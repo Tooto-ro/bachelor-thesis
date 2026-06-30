@@ -200,25 +200,3 @@ def load(dataset_name: str) -> dict:
 def load_all() -> dict:
     """Load all datasets. Returns dict keyed by dataset name."""
     return {name: loader() for name, loader in LOADERS.items()}
-
-
-# TESTING
-if __name__ == "__main__":
-    datasets_to_load = [ACTIVE_DATASET] if ACTIVE_DATASET else list(LOADERS.keys())
-    print(f"ACTIVE_DATASET = {ACTIVE_DATASET}")
-    print(f"Loading: {datasets_to_load}\n")
-
-    for name in datasets_to_load:
-        result = load(name)
-        data   = result["data"]
-        target = result["target"]
-
-        print(f"\n  Node types    : {data.node_types}")
-        print(f"  Edge types    : {data.edge_types}")
-        print(f"  Target nodes  : {data[target].y.shape[0]}")
-        print(f"  Train nodes   : {result['train_mask'].sum().item()}")
-        print(f"  Val nodes     : {result['val_mask'].sum().item()}")
-        print(f"  Test nodes    : {result['test_mask'].sum().item()}")
-        print()
-
-    print("loader.py OK")
