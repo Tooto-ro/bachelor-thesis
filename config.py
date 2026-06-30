@@ -1,0 +1,103 @@
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# environment
+ENV_LABEL = os.getenv("ENV_LABEL", "local")  # local or vsc5
+
+# datasets
+DATASETS = ["dblp", "acm", "imdb", "ogb-mag"]
+
+# Target node type per dataset — classify target
+DATASET_TARGET_NODE = {
+    "dblp":    "author",
+    "acm":     "paper",
+    "imdb":    "movie",
+    "ogb-mag": "paper",
+}
+
+# Number of classes per dataset
+DATASET_NUM_CLASSES = {
+    "dblp":    4,
+    "acm":     3,
+    "imdb":    3,
+    "ogb-mag": 349,
+}
+
+# models
+# Grouped by family for analysis layer
+HOMOGENEOUS_MODELS  = ["gcn", "graphsage", "gat"]
+RELATIONAL_MODELS   = ["rgcn", "rgat"]
+KGE_MODELS          = ["transe", "distmult", "complex"]
+MODELS              = HOMOGENEOUS_MODELS + RELATIONAL_MODELS + KGE_MODELS
+
+# search strategies
+SEARCH_STRATEGIES = ["grid", "random", "bayesian"]
+
+# seeds
+SEEDS = [42, 123, 456]
+
+# train / val / test split ratios
+SPLIT_RATIOS = (0.6, 0.2, 0.2)
+
+# hyperparameter search spaces
+# TODO: implement proper search and replace the values below
+
+# Shared GNN space (homogeneous + relational models)
+GNN_SEARCH_SPACE = {
+    "lr":          [1e-3, 1e-4],           # learning rate
+    "hidden_dim":  [64, 128, 256],         # hidden layer width
+    "num_layers":  [2, 3],                 # message passing depth
+    "dropout":     [0.3, 0.5],             # dropout rate
+    "weight_decay":[0.0, 1e-5],            # L2 regularisation
+}
+
+# KGE phase 1 — embedding training
+KGE_EMBEDDING_SEARCH_SPACE = {
+    "lr":           [1e-3, 1e-4],
+    "embedding_dim":[64, 128, 256],
+    "margin":       [1.0, 2.0],           # margin for margin ranking loss
+    "neg_samples":  [1, 5],               # negative samples per positive triple
+    "weight_decay": [0.0, 1e-5],
+}
+
+# KGE phase 2 — MLP classifier on frozen embeddings
+KGE_MLP_SEARCH_SPACE = {
+    "lr":          [1e-3, 1e-4],
+    "hidden_dim":  [64, 128],
+    "dropout":     [0.3, 0.5],
+    "weight_decay":[0.0, 1e-5],
+}
+
+# Number of trials for random and Bayesian search
+RANDOM_SEARCH_TRIALS  = 20
+BAYESIAN_SEARCH_TRIALS = 30
+
+# training
+MAX_EPOCHS              = 200
+EARLY_STOPPING_PATIENCE = 20           # stop if val loss doesn't improve
+MIN_EPOCHS              = 10           # don't stop before this regardless
+
+# inference
+INFERENCE_RUNS = 10                    # forward passes per trained model
+
+# paths
+DATA_CACHE_DIR  = "data/cache"         # processed datasets and splits cached here
+CHECKPOINT_DIR  = "checkpoints"        # model checkpoints saved here
+LOG_DIR         = "logs"               # local fallback logs (not S3)
+
+# green AI constants
+EU_CARBON_INTENSITY_GCO2_PER_WH = 0.276   # gCO2eq per Wh, EU grid average
+US_CARBON_INTENSITY_GCO2_PER_WH = 0.386   # gCO2eq per Wh, US grid average (for comparison)
+
+# profiler
+PROFILER_SAMPLE_INTERVAL_S = 0.2      # background thread sampling interval in seconds
+
+# database
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+# s3 / logging
+S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", None)   # None = real AWS
+S3_BUCKET       = os.getenv("S3_BUCKET", "thesis-logs")
+AWS_REGION      = os.getenv("AWS_REGION", "us-east-1")
