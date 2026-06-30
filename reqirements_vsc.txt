@@ -1,0 +1,30 @@
+# ── VSC-5 / CUDA 12.1 (A40 GPU) ───────────────────────────────────────────────
+# install with:
+#   pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cu121
+#   pip install torch-scatter torch-sparse torch-cluster -f https://data.pyg.org/whl/torch-2.3.0+cu121.html
+#   pip install -r requirements-vsc5.txt
+
+# foundation
+python-dotenv==1.0.1
+psycopg2-binary==2.9.9
+sqlalchemy==2.0.30
+boto3==1.34.69
+
+# ml — pyg and friends (torch installed separately above)
+torch-geometric==2.5.3
+
+# data
+scikit-learn==1.4.2
+numpy==1.26.4
+pandas==2.2.2
+ogb==1.3.6
+optuna==3.6.1
+
+# profiling
+psutil==5.9.8
+
+# analysis
+plotly==5.22.0
+matplotlib==3.9.0
+seaborn==0.13.2
+scipy==1.13.0
