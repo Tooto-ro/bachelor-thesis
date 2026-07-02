@@ -123,8 +123,11 @@ class Profiler:
         )
 
         # energy: average power (W) * time (h) = Wh
+        # NOTE: energy_wh is the measured ground truth. CO2 is intentionally
+        # NOT computed here — it is a derived estimate that depends on the
+        # environment's PUE and grid carbon intensity, and is calculated in
+        # the analysis layer (energy_wh * pue * carbon_intensity).
         energy_wh   = avg_power_w * (wall_time_s / 3600)
-        co2_grams   = energy_wh * config.EU_CARBON_INTENSITY_GCO2_PER_WH
 
         time_per_epoch_s = (
             wall_time_s / self.num_epochs
@@ -139,7 +142,6 @@ class Profiler:
             "avg_gpu_pct":      round(avg_gpu_pct, 2),
             "avg_power_w":      round(avg_power_w, 2),
             "energy_wh":        round(energy_wh, 6),
-            "co2_grams":        round(co2_grams, 6),
         }
 
         if exc_type is not None:
