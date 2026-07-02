@@ -115,6 +115,27 @@ def test_store_metrics_ignores_unknown_keys(created_run_ids):
     assert "not_a_real_col" not in row
 
 
+def test_store_new_metric_columns(created_run_ids):
+    """train_val_gap and inference metrics should store correctly."""
+    run_id = db.create_run(
+        model="gcn", dataset="dblp", search_strategy="grid",
+        seed=42, phase="inference",
+    )
+    created_run_ids.append(run_id)
+
+    db.store_metrics(run_id, {
+        "train_val_gap":          -0.17,
+        "throughput_nodes_per_s": 15000.0,
+        "latency_p50_ms":         2.3,
+        "latency_p95_ms":         4.1,
+    })
+    row = db.get_run(run_id)
+    assert row["train_val_gap"] == -0.17
+    assert row["throughput_nodes_per_s"] == 15000.0
+    assert row["latency_p50_ms"] == 2.3
+    assert row["latency_p95_ms"] == 4.1
+
+
 def test_ablation_run(created_run_ids):
     run_id = db.create_run(
         model="gcn", dataset="dblp", search_strategy="grid",
@@ -140,6 +161,36 @@ def test_normal_run_has_null_ablation(created_run_ids):
     created_run_ids.append(run_id)
     row = db.get_run(run_id)
     assert row["ablation"] is None
+
+
+def test_environment_defaults_to_config(created_run_ids):
+    """When not passed, environment should default to config.ENV_LABEL."""
+    import config
+    run_id = db.create_run(
+        model="gcn", dataset="dblp", search_strategy="grid",
+        seed=42, phase="training",
+    )
+    created_run_ids.append(run_id)
+    row = db.get_run(run_id)
+    assert row["environment"] == config.ENV_LABEL
+
+
+def test_environment_explicit_and_queryable(created_run_ids):
+    run_id = db.create_run(
+        model="gcn", dataset="dblp", search_strategy="grid",
+        seed=42, phase="training", environment="vsc5",
+    )
+    created_run_ids.append(run_id)
+
+    row = db.get_run(run_id)
+    assert row["environment"] == "vsc5"
+
+    # filterable via query_runs
+    results = db.query_runs(environment="vsc5")
+    assert any(r["run_id"] == run_id for r in results)
+    # should not appear when filtering a different environment
+    other = db.query_runs(environment="local")
+    assert all(r["run_id"] != run_id for r in other)
 
 
 def test_query_runs_filters(created_run_ids):

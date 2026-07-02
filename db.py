@@ -35,6 +35,7 @@ METRIC_COLUMNS = {
     "weighted_f1",
     "roc_auc",
     "convergence_epoch",
+    "train_val_gap",
     # resource
     "wall_time_s",
     "time_per_epoch_s",
@@ -44,6 +45,10 @@ METRIC_COLUMNS = {
     "energy_wh",
     "co2_grams",
     "num_params",
+    # inference
+    "throughput_nodes_per_s",
+    "latency_p50_ms",
+    "latency_p95_ms",
 }
 
 # connection
@@ -71,6 +76,7 @@ CREATE TABLE IF NOT EXISTS runs (
     search_strategy TEXT NOT NULL,
     seed            INTEGER NOT NULL,
     phase           TEXT NOT NULL CHECK (phase IN ('training', 'inference')),
+    environment     TEXT NOT NULL,
     hyperparams     JSONB,
     ablation        JSONB,
 
@@ -85,6 +91,7 @@ CREATE TABLE IF NOT EXISTS runs (
     weighted_f1         DOUBLE PRECISION,
     roc_auc             DOUBLE PRECISION,
     convergence_epoch   INTEGER,
+    train_val_gap       DOUBLE PRECISION,
 
     -- resource metrics
     wall_time_s         DOUBLE PRECISION,
@@ -95,6 +102,11 @@ CREATE TABLE IF NOT EXISTS runs (
     energy_wh           DOUBLE PRECISION,
     co2_grams           DOUBLE PRECISION,
     num_params          BIGINT,
+
+    -- inference metrics
+    throughput_nodes_per_s  DOUBLE PRECISION,
+    latency_p50_ms          DOUBLE PRECISION,
+    latency_p95_ms          DOUBLE PRECISION,
 
     -- timestamps
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -134,14 +146,21 @@ def create_run(
     phase: str,
     hyperparams: dict = None,
     ablation: dict = None,
+    environment: str = None,
 ) -> str:
     """
     Insert a new run row with status='pending'.
     Returns the run_id (UUID string).
+
+    environment defaults to config.ENV_LABEL (the machine this runs on),
+    so callers rarely need to pass it explicitly.
     """
+    if environment is None:
+        environment = config.ENV_LABEL
+
     sql = """
-        INSERT INTO runs (model, dataset, search_strategy, seed, phase, hyperparams, ablation)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        INSERT INTO runs (model, dataset, search_strategy, seed, phase, environment, hyperparams, ablation)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING run_id
     """
     with get_conn() as conn:
@@ -152,6 +171,7 @@ def create_run(
                 search_strategy,
                 seed,
                 phase,
+                environment,
                 json.dumps(hyperparams) if hyperparams else None,
                 json.dumps(ablation)    if ablation    else None,
             ))
@@ -210,6 +230,7 @@ def query_runs(
     search_strategy: str = None,
     phase: str = None,
     status: str = None,
+    environment: str = None,
     ablation_only: bool = False,
 ) -> list[dict]:
     """
@@ -230,6 +251,8 @@ def query_runs(
         conditions.append("phase = %s");            values.append(phase)
     if status:
         conditions.append("status = %s");           values.append(status)
+    if environment:
+        conditions.append("environment = %s");      values.append(environment)
     if ablation_only:
         conditions.append("ablation IS NOT NULL")
 
