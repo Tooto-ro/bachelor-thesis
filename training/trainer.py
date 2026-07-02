@@ -1,0 +1,176 @@
+"""
+training/trainer.py
+The shared training loop for all GNN models (GCN, GraphSAGE, GAT, RGCN, RGAT).
+
+One function, train_model(), handles the full cycle:
+    - move data to device
+    - set up optimizer from hyperparams
+    - training loop with early stopping
+    - wrap in Profiler (energy/time/vram)
+    - compute final test metrics + train_val_gap
+    - save checkpoint to CHECKPOINT_DIR/{run_id}.pt
+    - return a metrics dict for db.store_metrics()
+
+The trainer does NOT create the DB run or the logger — the caller
+(main.py / search.py) creates those and passes them in. The trainer just
+trains one model and returns numbers.
+
+Models are called uniformly as model(data): each model pulls what it needs
+(GCN uses x/edge_index, RGCN also uses edge_type), so the trainer never
+branches on model type.
+"""
+
+import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).parent.parent))
+
+import torch
+import torch.nn.functional as F
+
+import config
+from profiler import Profiler
+from evaluation.metrics import compute_metrics
+
+
+def _move_to_device(data: dict, device) -> dict:
+    """Return a copy of the data dict with every tensor moved to device."""
+    moved = {}
+    for k, v in data.items():
+        moved[k] = v.to(device) if torch.is_tensor(v) else v
+    return moved
+
+
+def _masked_logits_and_labels(out, data):
+    """
+    Align model output with target-node labels.
+
+    Homogeneous/relational pipelines return logits over ALL nodes, but labels
+    only exist for target nodes. target_mask selects target rows from `out`;
+    the split masks (train/val/test) are already in full-node space.
+
+    Returns (target_logits, labels, train_mask_t, val_mask_t, test_mask_t)
+    where the masks are expressed relative to the target-node subset.
+    """
+    target_mask = data["target_mask"]
+    target_logits = out[target_mask]            # [n_target, num_classes]
+    labels        = data["labels"]              # [n_target]
+
+    # split masks are full-node-space bool; restrict to target nodes
+    train_mask = data["train_mask"][target_mask]
+    val_mask   = data["val_mask"][target_mask]
+    test_mask  = data["test_mask"][target_mask]
+
+    return target_logits, labels, train_mask, val_mask, test_mask
+
+
+def train_model(model, data: dict, hyperparams: dict,
+                run_id: str, logger=None, device=None) -> dict:
+    """
+    Train a single GNN model and return a metrics dict.
+
+    Args:
+        model       : instantiated GNN model (nn.Module)
+        data        : dict from a data pipeline (homogeneous/relational)
+        hyperparams : dict with lr, weight_decay, and optionally
+                      max_epochs / patience / min_epochs (else config defaults)
+        run_id      : UUID string, used for the checkpoint filename
+        logger      : Logger instance or None
+        device      : torch.device; auto-detected if None
+
+    Returns:
+        metrics dict ready for db.store_metrics()
+    """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    data  = _move_to_device(data, device)
+    model = model.to(device)
+
+    lr           = hyperparams.get("lr", 1e-3)
+    weight_decay = hyperparams.get("weight_decay", 0.0)
+    max_epochs   = hyperparams.get("max_epochs", config.MAX_EPOCHS)
+    patience     = hyperparams.get("patience", config.EARLY_STOPPING_PATIENCE)
+    min_epochs   = hyperparams.get("min_epochs", config.MIN_EPOCHS)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    best_val_loss     = float("inf")
+    best_train_loss   = float("inf")
+    convergence_epoch = max_epochs
+    patience_counter  = 0
+    best_state        = None
+
+    with Profiler(
+        run_id        = run_id,
+        logger        = logger,
+        phase         = "training",
+        num_epochs    = max_epochs,
+        extra_context = {"num_params": num_params, **hyperparams},
+    ) as prof:
+        for epoch in range(1, max_epochs + 1):
+            # ── train step ─────────────────────────────────────────────────────
+            model.train()
+            optimizer.zero_grad()
+            out = model(data)
+            tl, labels, train_mask, val_mask, _ = _masked_logits_and_labels(out, data)
+            loss = F.cross_entropy(tl[train_mask], labels[train_mask])
+            loss.backward()
+            optimizer.step()
+
+            # ── validation ─────────────────────────────────────────────────────
+            model.eval()
+            with torch.no_grad():
+                out = model(data)
+                tl, labels, _, val_mask, _ = _masked_logits_and_labels(out, data)
+                val_loss = F.cross_entropy(tl[val_mask], labels[val_mask]).item()
+
+            # ── early stopping bookkeeping ─────────────────────────────────────
+            if val_loss < best_val_loss:
+                best_val_loss     = val_loss
+                best_train_loss   = loss.item()
+                convergence_epoch = epoch
+                patience_counter  = 0
+                best_state        = {k: v.detach().cpu().clone()
+                                     for k, v in model.state_dict().items()}
+            else:
+                patience_counter += 1
+
+            if logger:
+                logger.log("epoch.completed", {
+                    "epoch":    epoch,
+                    "loss":     round(loss.item(), 4),
+                    "val_loss": round(val_loss, 4),
+                })
+
+            if epoch >= min_epochs and patience_counter >= patience:
+                break
+
+    # ── restore best weights ───────────────────────────────────────────────────
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    # ── final test metrics ─────────────────────────────────────────────────────
+    model.eval()
+    with torch.no_grad():
+        out = model(data)
+        tl, labels, _, _, test_mask = _masked_logits_and_labels(out, data)
+        test_metrics = compute_metrics(tl, labels, test_mask)
+
+    train_val_gap = round(best_train_loss - best_val_loss, 6)
+
+    # ── save checkpoint ────────────────────────────────────────────────────────
+    ckpt_dir = Path(config.CHECKPOINT_DIR)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = ckpt_dir / f"{run_id}.pt"
+    torch.save(model.state_dict(), ckpt_path)
+
+    # ── assemble metrics ───────────────────────────────────────────────────────
+    metrics = {
+        **prof.result,
+        **test_metrics,
+        "convergence_epoch": convergence_epoch,
+        "train_val_gap":     train_val_gap,
+        "num_params":        num_params,
+    }
+    return metrics
