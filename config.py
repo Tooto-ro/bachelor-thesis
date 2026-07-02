@@ -4,7 +4,43 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # environment
-ENV_LABEL = os.getenv("ENV_LABEL", "local")  # local or vsc5
+# Which environment this process is running in. Set via .env per machine.
+# Must be a key in ENVIRONMENTS below.
+ENV_LABEL = os.getenv("ENV_LABEL", "local")
+
+# Per-environment energy accounting.
+#   pue              — Power Usage Effectiveness (facility overhead multiplier).
+#                      1.0 = no datacenter cooling overhead (e.g. a laptop).
+#                      Datacenters are typically 1.4-1.6; efficient ones lower.
+#   carbon_intensity — gCO2eq per Wh of the electricity supplying this machine.
+#
+# co2 is DERIVED at analysis time, not measured:
+#   co2_grams = energy_wh * pue * carbon_intensity
+# Because energy_wh is the ground-truth stored measurement, CO2 can always be
+# recomputed when better PUE / carbon figures arrive — no re-runs needed.
+#
+# Adding a new environment = one new entry here (plus ENV_LABEL in that .env).
+# NOTE: pue values are placeholders pending real figures from facility operators.
+ENVIRONMENTS = {
+    "local": {
+        # personal machine: no datacenter cooling, Austrian residential grid.
+        "pue":              1.00,
+        "carbon_intensity": 0.110,   # gCO2/Wh, Austria grid avg (hydro-heavy) — verify
+        "description":      "Local Windows machine, RTX 5070 (whole-GPU power, incl. background)",
+    },
+    "vsc5": {
+        # VSC-5 HPC, hot-water cooled (expected low PUE). Exclusive node per job.
+        "pue":              1.10,    # placeholder — request actual figure from VSC-5
+        "carbon_intensity": 0.110,   # placeholder — request sourcing from VSC-5
+        "description":      "VSC-5 HPC, NVIDIA A40, exclusive SLURM node",
+    },
+    "uni": {
+        # university cluster, air-cooled (higher PUE), 20-series GPUs.
+        "pue":              1.50,    # placeholder — request actual figure from cluster admins
+        "carbon_intensity": 0.110,   # placeholder — request sourcing from cluster admins
+        "description":      "University cluster, RTX 20-series, exclusive node",
+    },
+}
 
 # datasets
 DATASETS = ["dblp", "acm", "imdb", "ogb-mag"]

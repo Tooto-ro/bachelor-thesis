@@ -48,6 +48,17 @@ def test_carbon_intensity_positive():
     assert config.US_CARBON_INTENSITY_GCO2_PER_WH > 0
 
 
+def test_environments_structure():
+    assert isinstance(config.ENVIRONMENTS, dict)
+    assert config.ENV_LABEL in config.ENVIRONMENTS, \
+        "ENV_LABEL must be a key in ENVIRONMENTS"
+    for name, env in config.ENVIRONMENTS.items():
+        assert "pue" in env, f"{name} missing pue"
+        assert "carbon_intensity" in env, f"{name} missing carbon_intensity"
+        assert env["pue"] >= 1.0, f"{name} pue must be >= 1.0"
+        assert env["carbon_intensity"] > 0, f"{name} carbon_intensity must be positive"
+
+
 def test_profiler_sample_interval_positive():
     assert config.PROFILER_SAMPLE_INTERVAL_S > 0
 
