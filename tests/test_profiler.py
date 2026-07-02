@@ -11,7 +11,6 @@ import time
 
 import pytest
 
-import config
 from profiler import Profiler
 
 
@@ -44,9 +43,17 @@ def test_metrics_keys_present():
 
     expected = {
         "wall_time_s", "time_per_epoch_s", "peak_vram_mb",
-        "avg_gpu_pct", "avg_power_w", "energy_wh", "co2_grams",
+        "avg_gpu_pct", "avg_power_w", "energy_wh",
     }
     assert expected.issubset(prof.result.keys())
+
+
+def test_co2_not_computed_by_profiler():
+    """co2 is a derived estimate — profiler should NOT compute it."""
+    logger = MockLogger()
+    with Profiler(run_id="test", logger=logger, phase="training", num_epochs=10) as prof:
+        time.sleep(0.2)
+    assert "co2_grams" not in prof.result
 
 
 def test_wall_time_positive():
@@ -71,15 +78,6 @@ def test_time_per_epoch_none_without_epochs():
     with Profiler(run_id="test", logger=logger, phase="inference") as prof:
         time.sleep(0.2)
     assert prof.result["time_per_epoch_s"] is None
-
-
-def test_co2_proportional_to_energy():
-    logger = MockLogger()
-    with Profiler(run_id="test", logger=logger, phase="training", num_epochs=10) as prof:
-        time.sleep(0.3)
-    # co2 = energy * carbon intensity
-    expected_co2 = prof.result["energy_wh"] * config.EU_CARBON_INTENSITY_GCO2_PER_WH
-    assert abs(prof.result["co2_grams"] - expected_co2) < 1e-6
 
 
 def test_logs_started_and_completed():
@@ -125,5 +123,5 @@ def test_metrics_non_negative():
     with Profiler(run_id="test", logger=logger, phase="training", num_epochs=10) as prof:
         time.sleep(0.3)
     for key in ["wall_time_s", "peak_vram_mb", "avg_gpu_pct",
-                "avg_power_w", "energy_wh", "co2_grams"]:
+                "avg_power_w", "energy_wh"]:
         assert prof.result[key] >= 0, f"{key} should be non-negative"
