@@ -1,0 +1,262 @@
+"""
+training/search.py
+Hyperparameter search — executes one cell of the experiment matrix:
+(model, dataset, strategy, seed) -> one winning trained model.
+
+Strategies:
+    grid     — every combination of the search space
+    random   — RANDOM_SEARCH_TRIALS random combinations (seeded)
+    bayesian — BAYESIAN_SEARCH_TRIALS Optuna TPE suggestions (RDBStorage
+               on the same Postgres, enabling parallel workers later)
+
+Each trial is a FULL training via train_model(). The trial with the best
+validation macro-F1 wins: its checkpoint and metrics become the final
+result stored in the training table, together with the aggregate cost of
+the whole search (search_total_energy_wh / _time_s / _n_trials).
+
+Error handling (two levels):
+    trial-level  — a failing trial (e.g. CUDA OOM) is logged as a
+                   search.trial event with status=failed and skipped;
+                   the search continues. KeyboardInterrupt is NOT caught
+                   here — it escapes to the search level.
+    search-level — any failure of the search itself (data loading, all
+                   trials failed, Ctrl+C) marks the DB row failed with
+                   the error message, logs search.failed, and re-raises.
+
+Usage:
+    from training.search import run_search
+    run_id = run_search("gcn", "dblp", "grid", 42)
+"""
+
+import sys
+import itertools
+import random as pyrandom
+import time
+import traceback
+from pathlib import Path
+sys.path.append(str(Path(__file__).parent.parent))
+
+import torch
+
+import config
+import db
+from logger import Logger
+from training.trainer import train_model
+from datasets.loader import load
+from datasets.homogeneous import to_homogeneous_input
+from datasets.relational import to_relational_input
+
+# model name -> class. Grows as models are implemented.
+from models.gcn import GCN
+
+MODEL_REGISTRY = {
+    "gcn": GCN,
+    # "graphsage": GraphSAGE,
+    # "gat":       GAT,
+    # "rgcn":      RGCN,
+    # "rgat":      RGAT,
+}
+
+
+# ── data preparation per model family ──────────────────────────────────────────
+def _prepare_data(model_name: str, dataset_name: str) -> dict:
+    result = load(dataset_name)
+    if model_name in config.HOMOGENEOUS_MODELS:
+        return to_homogeneous_input(result)
+    if model_name in config.RELATIONAL_MODELS:
+        return to_relational_input(result)
+    raise ValueError(f"run_search only handles GNN models, got '{model_name}' "
+                     f"(KGE models use the separate kge_trainer)")
+
+
+def _build_model(model_name: str, data: dict, hp: dict):
+    cls = MODEL_REGISTRY.get(model_name)
+    if cls is None:
+        raise ValueError(f"Model '{model_name}' not in MODEL_REGISTRY "
+                         f"(implemented: {list(MODEL_REGISTRY)})")
+    kwargs = dict(
+        in_dim     = data["d_max"],
+        hidden_dim = hp.get("hidden_dim", 64),
+        out_dim    = data["num_classes"],
+        num_layers = hp.get("num_layers", 2),
+        dropout    = hp.get("dropout", 0.5),
+    )
+    if "num_relations" in data:          # relational models need it
+        kwargs["num_relations"] = data["num_relations"]
+    return cls(**kwargs)
+
+
+# ── config generation per strategy ─────────────────────────────────────────────
+def _grid_configs(space: dict) -> list[dict]:
+    keys, values = zip(*space.items())
+    return [dict(zip(keys, combo)) for combo in itertools.product(*values)]
+
+
+def _random_configs(space: dict, n: int, seed: int) -> list[dict]:
+    rng = pyrandom.Random(seed)
+    return [{k: rng.choice(v) for k, v in space.items()} for _ in range(n)]
+
+
+# ── the search ─────────────────────────────────────────────────────────────────
+def run_search(model_name: str, dataset_name: str,
+               strategy: str, seed: int) -> str:
+    """
+    Run one full hyperparameter search. Returns the run_id of the
+    winning training row (status=completed) in the DB.
+    """
+    if strategy not in config.SEARCH_STRATEGIES:
+        raise ValueError(f"Unknown strategy '{strategy}', "
+                         f"choose from {config.SEARCH_STRATEGIES}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # one DB row for the whole search; its final content = the winner
+    run_id = db.create_training_run(
+        model=model_name, dataset=dataset_name,
+        search_strategy=strategy, seed=seed,
+    )
+    logger = Logger(run_id=run_id, model=model_name, dataset=dataset_name)
+    db.update_training_status(run_id, "running")
+
+    ckpt_dir = Path(config.CHECKPOINT_DIR)
+
+    try:
+        torch.manual_seed(seed)
+        data  = _prepare_data(model_name, dataset_name)
+        space = config.GNN_SEARCH_SPACE
+
+        logger.log("search.started", {
+            "strategy": strategy, "seed": seed, "space": {
+                k: v for k, v in space.items()
+            },
+        })
+
+        best = {
+            "score":   -1.0,      # val macro-F1 of the best trial
+            "trial":   None,
+            "config":  None,
+            "metrics": None,
+        }
+        total_energy_wh = 0.0
+        total_time_s    = 0.0
+        n_trials_run    = 0
+
+        def run_trial(trial_idx: int, hp: dict) -> float | None:
+            """Train one config fully. Returns val macro-F1 or None on failure."""
+            nonlocal total_energy_wh, total_time_s, n_trials_run
+            trial_id = f"{run_id}_trial_{trial_idx:03d}"
+            torch.manual_seed(seed)              # same init for every config
+            try:
+                model   = _build_model(model_name, data, hp)
+                metrics = train_model(model, data, hyperparams=hp,
+                                      run_id=trial_id, logger=None,
+                                      device=device)
+            except KeyboardInterrupt:
+                raise                             # escapes to search level
+            except Exception as e:
+                logger.log("search.trial", {
+                    "trial": trial_idx, "config": hp,
+                    "status": "failed", "error": str(e),
+                })
+                return None
+
+            n_trials_run    += 1
+            total_energy_wh += metrics.get("energy_wh") or 0.0
+            total_time_s    += metrics.get("wall_time_s") or 0.0
+            score = metrics.get("val_macro_f1") or 0.0
+
+            logger.log("search.trial", {
+                "trial": trial_idx, "config": hp, "status": "completed",
+                "val_macro_f1": score,
+                "val_accuracy": metrics.get("val_accuracy"),
+                "energy_wh":    metrics.get("energy_wh"),
+            })
+
+            if score > best["score"]:
+                best.update(score=score, trial=trial_idx,
+                            config=hp, metrics=metrics)
+            return score
+
+        # ── dispatch by strategy ───────────────────────────────────────────────
+        if strategy == "grid":
+            for i, hp in enumerate(_grid_configs(space)):
+                run_trial(i, hp)
+
+        elif strategy == "random":
+            for i, hp in enumerate(_random_configs(
+                    space, config.RANDOM_SEARCH_TRIALS, seed)):
+                run_trial(i, hp)
+
+        elif strategy == "bayesian":
+            import optuna
+            optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+            study = optuna.create_study(
+                study_name = f"{model_name}-{dataset_name}-{seed}-{run_id[:8]}",
+                storage    = db.get_optuna_storage(),
+                direction  = "maximize",
+                sampler    = optuna.samplers.TPESampler(seed=seed),
+                load_if_exists = True,
+            )
+
+            def objective(trial: "optuna.Trial") -> float:
+                hp = {k: trial.suggest_categorical(k, v)
+                      for k, v in space.items()}
+                score = run_trial(trial.number, hp)
+                if score is None:
+                    raise optuna.TrialPruned()    # failed trial: prune, continue
+                return score
+
+            study.optimize(objective, n_trials=config.BAYESIAN_SEARCH_TRIALS)
+
+        # ── conclude ───────────────────────────────────────────────────────────
+        if best["config"] is None:
+            raise RuntimeError(f"All {n_trials_run or 'attempted'} trials failed "
+                               f"— no winning model")
+
+        # promote winner's checkpoint to the final run_id, delete losers
+        winner_ckpt = ckpt_dir / f"{run_id}_trial_{best['trial']:03d}.pt"
+        final_ckpt  = ckpt_dir / f"{run_id}.pt"
+        if winner_ckpt.exists():
+            winner_ckpt.replace(final_ckpt)
+        for leftover in ckpt_dir.glob(f"{run_id}_trial_*.pt"):
+            leftover.unlink()
+
+        # store the winner + aggregate search cost
+        db.set_training_hyperparams(run_id, best["config"])
+        db.store_training_metrics(run_id, {
+            **best["metrics"],
+            "search_total_energy_wh": round(total_energy_wh, 6),
+            "search_total_time_s":    round(total_time_s, 4),
+            "search_n_trials":        n_trials_run,
+        })
+        db.update_training_status(run_id, "completed")
+
+        logger.log("search.completed", {
+            "winner_trial":  best["trial"],
+            "winner_config": best["config"],
+            "val_macro_f1":  best["score"],
+            "test_accuracy": best["metrics"].get("accuracy"),
+            "search_total_energy_wh": round(total_energy_wh, 6),
+            "search_n_trials": n_trials_run,
+        })
+        logger.flush()
+        logger.close()
+        return run_id
+
+    except KeyboardInterrupt:
+        db.update_training_status(run_id, "failed",
+                                  error_message="Interrupted by user")
+        logger.log("search.failed", {"error": "Interrupted by user"})
+        logger.flush()
+        logger.close()
+        raise
+
+    except Exception as e:
+        db.update_training_status(run_id, "failed", error_message=str(e))
+        logger.log("search.failed", {
+            "error": str(e), "traceback": traceback.format_exc(),
+        })
+        logger.flush()
+        logger.close()
+        raise
