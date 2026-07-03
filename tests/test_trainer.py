@@ -114,8 +114,27 @@ def test_metrics_have_expected_keys(cleanup_checkpoints):
     )
     for key in ["accuracy", "macro_f1", "weighted_f1",
                 "convergence_epoch", "train_val_gap", "num_params",
-                "wall_time_s", "energy_wh"]:
+                "wall_time_s", "energy_wh",
+                "val_accuracy", "val_macro_f1"]:
         assert key in metrics, f"missing {key}"
+
+
+def test_val_metrics_populated(cleanup_checkpoints):
+    """val metrics are what search selects on — they must be real numbers."""
+    data  = make_learnable_data()
+    model = GCN(in_dim=data["d_max"], hidden_dim=16, out_dim=data["num_classes"])
+    run_id = "test-trainer-8"
+    cleanup_checkpoints.append(run_id)
+
+    metrics = train_model(
+        model, data,
+        hyperparams={"lr": 0.01, "max_epochs": 30},
+        run_id=run_id,
+    )
+    assert metrics["val_accuracy"] is not None
+    assert 0.0 <= metrics["val_accuracy"] <= 1.0
+    assert metrics["val_macro_f1"] is not None
+    assert 0.0 <= metrics["val_macro_f1"] <= 1.0
 
 
 def test_model_learns(cleanup_checkpoints):

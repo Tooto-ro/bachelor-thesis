@@ -100,6 +100,7 @@ def train_model(model, data: dict, hyperparams: dict,
     convergence_epoch = max_epochs
     patience_counter  = 0
     best_state        = None
+    best_val_metrics  = {}
 
     with Profiler(
         run_id        = run_id,
@@ -133,6 +134,8 @@ def train_model(model, data: dict, hyperparams: dict,
                 patience_counter  = 0
                 best_state        = {k: v.detach().cpu().clone()
                                      for k, v in model.state_dict().items()}
+                # val metrics at the best epoch — used by search for selection
+                best_val_metrics  = compute_metrics(tl, labels, val_mask)
             else:
                 patience_counter += 1
 
@@ -166,11 +169,15 @@ def train_model(model, data: dict, hyperparams: dict,
     torch.save(model.state_dict(), ckpt_path)
 
     # ── assemble metrics ───────────────────────────────────────────────────────
+    # val_* keys are for SELECTION (search picks winners on validation);
+    # they are not DB columns and get filtered out by the metrics allowlist.
     metrics = {
         **prof.result,
         **test_metrics,
         "convergence_epoch": convergence_epoch,
         "train_val_gap":     train_val_gap,
         "num_params":        num_params,
+        "val_accuracy":      best_val_metrics.get("accuracy"),
+        "val_macro_f1":      best_val_metrics.get("macro_f1"),
     }
     return metrics
