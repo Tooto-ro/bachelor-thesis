@@ -1,0 +1,203 @@
+"""
+evaluation/inference.py
+Profiled inference on a trained model.
+
+Flow (the DB is the source of truth for model reconstruction):
+    run_inference(training_run_id)
+        -> fetch training row (model name, dataset, winning hyperparams)
+        -> rebuild the model architecture from hyperparams
+        -> load the checkpoint  checkpoints/{run_id}.pt
+        -> INFERENCE_RUNS timed forward passes over the full graph
+        -> aggregate: latency p50/p95/mean, throughput (test nodes/s)
+        -> profiled as one session (energy, vram, power)
+        -> one row in the inference table (raw latencies kept as JSONB)
+
+Latency = time of one full-graph forward pass (the model classifies all
+nodes at once; throughput is expressed per TEST node since those are the
+nodes being evaluated).
+
+Usage:
+    from evaluation.inference import run_inference
+    inference_id = run_inference(training_run_id)
+"""
+
+import sys
+import time
+import traceback
+from pathlib import Path
+sys.path.append(str(Path(__file__).parent.parent))
+
+import numpy as np
+import torch
+
+import config
+import db
+from logger import Logger
+from profiler import Profiler
+from datasets.loader import load
+from datasets.homogeneous import to_homogeneous_input
+from datasets.relational import to_relational_input
+
+# model name -> class (kept in sync with training/search.py)
+from models.gcn import GCN
+
+MODEL_REGISTRY = {
+    "gcn": GCN,
+    # "graphsage": GraphSAGE,
+    # "gat":       GAT,
+    # "rgcn":      RGCN,
+    # "rgat":      RGAT,
+}
+
+
+def _prepare_data(model_name: str, dataset_name: str) -> dict:
+    result = load(dataset_name)
+    if model_name in config.HOMOGENEOUS_MODELS:
+        return to_homogeneous_input(result)
+    if model_name in config.RELATIONAL_MODELS:
+        return to_relational_input(result)
+    raise ValueError(f"run_inference only handles GNN models, got '{model_name}'")
+
+
+def _build_model(model_name: str, data: dict, hp: dict):
+    cls = MODEL_REGISTRY.get(model_name)
+    if cls is None:
+        raise ValueError(f"Model '{model_name}' not in MODEL_REGISTRY "
+                         f"(implemented: {list(MODEL_REGISTRY)})")
+    kwargs = dict(
+        in_dim     = data["d_max"],
+        hidden_dim = hp.get("hidden_dim", 64),
+        out_dim    = data["num_classes"],
+        num_layers = hp.get("num_layers", 2),
+        dropout    = hp.get("dropout", 0.5),
+    )
+    if "num_relations" in data:
+        kwargs["num_relations"] = data["num_relations"]
+    return cls(**kwargs)
+
+
+def _move_to_device(data: dict, device) -> dict:
+    return {k: (v.to(device) if torch.is_tensor(v) else v)
+            for k, v in data.items()}
+
+
+def run_inference(training_run_id: str, device=None) -> str:
+    """
+    Run the profiled inference session for a completed training run.
+    Returns the inference_id of the stored row.
+    """
+    # ── fetch the training row (source of truth) ───────────────────────────────
+    training = db.get_training_run(training_run_id)
+    if training is None:
+        raise ValueError(f"No training run {training_run_id}")
+    if training["status"] != "completed":
+        raise ValueError(f"Training run {training_run_id} has status "
+                         f"'{training['status']}', expected 'completed'")
+
+    model_name   = training["model"]
+    dataset_name = training["dataset"]
+    hyperparams  = training["hyperparams"] or {}
+
+    ckpt_path = Path(config.CHECKPOINT_DIR) / f"{training_run_id}.pt"
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Checkpoint missing: {ckpt_path}")
+
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    inference_id = db.create_inference_run(training_run_id=training_run_id)
+    logger = Logger(run_id=inference_id, model=model_name, dataset=dataset_name)
+    db.update_inference_status(inference_id, "running")
+
+    try:
+        # ── rebuild model from DB hyperparams + checkpoint ─────────────────────
+        data  = _prepare_data(model_name, dataset_name)
+        data  = _move_to_device(data, device)
+
+        model = _build_model(model_name, data, hyperparams)
+        state = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(state)
+        model = model.to(device)
+        model.eval()
+
+        n_test_nodes = int(data["test_mask"].sum().item())
+
+        logger.log("inference.started", {
+            "training_run_id": training_run_id,
+            "n_passes":        config.INFERENCE_RUNS,
+            "n_test_nodes":    n_test_nodes,
+        })
+
+        # ── warmup pass (CUDA init, kernel compilation — not measured) ─────────
+        with torch.no_grad():
+            model(data)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+        # ── measured passes, profiled as one session ───────────────────────────
+        latencies_ms = []
+        with Profiler(
+            run_id        = inference_id,
+            logger        = logger,
+            phase         = "inference",
+            extra_context = {"training_run_id": training_run_id},
+        ) as prof:
+            with torch.no_grad():
+                for i in range(config.INFERENCE_RUNS):
+                    t0 = time.perf_counter()
+                    model(data)
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    latency_ms = (time.perf_counter() - t0) * 1000
+                    latencies_ms.append(latency_ms)
+
+                    logger.log("inference.pass", {
+                        "pass":       i,
+                        "latency_ms": round(latency_ms, 4),
+                    })
+
+        # ── aggregate ──────────────────────────────────────────────────────────
+        lat = np.array(latencies_ms)
+        latency_p50  = float(np.percentile(lat, 50))
+        latency_p95  = float(np.percentile(lat, 95))
+        latency_mean = float(lat.mean())
+        # nodes evaluated per second, based on median pass time
+        throughput   = n_test_nodes / (latency_p50 / 1000)
+
+        metrics = {
+            **prof.result,
+            "latency_p50_ms":         round(latency_p50, 4),
+            "latency_p95_ms":         round(latency_p95, 4),
+            "latency_mean_ms":        round(latency_mean, 4),
+            "raw_latencies_ms":       [round(x, 4) for x in latencies_ms],
+            "throughput_nodes_per_s": round(throughput, 2),
+        }
+        db.store_inference_metrics(inference_id, metrics)
+        db.update_inference_status(inference_id, "completed")
+
+        logger.log("inference.completed", {
+            "latency_p50_ms":         metrics["latency_p50_ms"],
+            "latency_p95_ms":         metrics["latency_p95_ms"],
+            "throughput_nodes_per_s": metrics["throughput_nodes_per_s"],
+            "energy_wh":              metrics.get("energy_wh"),
+        })
+        logger.flush()
+        logger.close()
+        return inference_id
+
+    except KeyboardInterrupt:
+        db.update_inference_status(inference_id, "failed",
+                                   error_message="Interrupted by user")
+        logger.log("inference.failed", {"error": "Interrupted by user"})
+        logger.flush()
+        logger.close()
+        raise
+
+    except Exception as e:
+        db.update_inference_status(inference_id, "failed", error_message=str(e))
+        logger.log("inference.failed", {
+            "error": str(e), "traceback": traceback.format_exc(),
+        })
+        logger.flush()
+        logger.close()
+        raise
