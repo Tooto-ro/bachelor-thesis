@@ -111,9 +111,16 @@ RANDOM_SEARCH_TRIALS  = 20
 BAYESIAN_SEARCH_TRIALS = 30
 
 # training
-MAX_EPOCHS              = 200
-EARLY_STOPPING_PATIENCE = 20           # stop if val loss doesn't improve
+MAX_EPOCHS              = 200          # hard safety ceiling (protocol normally stops via LR decay)
+EARLY_STOPPING_PATIENCE = 20           # legacy fallback if lr_decay disabled
 MIN_EPOCHS              = 10           # don't stop before this regardless
+
+# learning-rate decay protocol (Dwivedi et al., 2022):
+# ReduceLROnPlateau — halve the LR when val loss stalls for LR_DECAY_PATIENCE
+# epochs; stop training once the LR falls below LR_MIN.
+LR_DECAY_FACTOR   = 0.5
+LR_DECAY_PATIENCE = 10                 # epochs without val improvement before halving
+LR_MIN            = 1e-6               # training stops when LR decays below this
 
 # inference
 INFERENCE_RUNS = 10                    # forward passes per trained model

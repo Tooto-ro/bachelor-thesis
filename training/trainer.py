@@ -89,10 +89,17 @@ def train_model(model, data: dict, hyperparams: dict,
     lr           = hyperparams.get("lr", 1e-3)
     weight_decay = hyperparams.get("weight_decay", 0.0)
     max_epochs   = hyperparams.get("max_epochs", config.MAX_EPOCHS)
-    patience     = hyperparams.get("patience", config.EARLY_STOPPING_PATIENCE)
     min_epochs   = hyperparams.get("min_epochs", config.MIN_EPOCHS)
+    # LR decay protocol (Dwivedi et al., 2022): halve LR when val loss stalls,
+    # stop when LR < lr_min. `patience` here is the scheduler's patience.
+    patience     = hyperparams.get("patience", config.LR_DECAY_PATIENCE)
+    lr_factor    = hyperparams.get("lr_factor", config.LR_DECAY_FACTOR)
+    lr_min       = hyperparams.get("lr_min", config.LR_MIN)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", factor=lr_factor, patience=patience,
+    )
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     best_val_loss     = float("inf")
@@ -139,14 +146,20 @@ def train_model(model, data: dict, hyperparams: dict,
             else:
                 patience_counter += 1
 
+            # LR decay protocol: halve LR when val loss plateaus
+            scheduler.step(val_loss)
+            current_lr = optimizer.param_groups[0]["lr"]
+
             if logger:
                 logger.log("epoch.completed", {
                     "epoch":    epoch,
                     "loss":     round(loss.item(), 4),
                     "val_loss": round(val_loss, 4),
+                    "lr":       current_lr,
                 })
 
-            if epoch >= min_epochs and patience_counter >= patience:
+            # stop when the LR has decayed to negligible — model has converged
+            if epoch >= min_epochs and current_lr < lr_min:
                 break
 
     # ── restore best weights ───────────────────────────────────────────────────
