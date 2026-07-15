@@ -32,58 +32,96 @@ import config
 
 # ── console formatting ─────────────────────────────────────────────────────────
 
-# event types that trigger a separator line before printing
+# events that mark a new phase — print a separator line before them.
+# repeated per-step events (epoch.completed, search.trial, inference.pass)
+# are NOT listed: they only get a separator when the event type changes.
 SEPARATOR_EVENTS = {
-    "run.started",
-    "run.completed",
-    "run.failed",
-    "inference.started",
-    "inference.completed",
-    "inference.failed",
-    "ablation.started",
-    "ablation.completed",
-    "search.trial",
+    "search.started", "search.completed", "search.failed",
+    "training.started", "training.completed", "training.failed",
+    "inference.started", "inference.completed", "inference.failed",
+    "inference.summary",
+    "run.started", "run.completed", "run.failed",
+    "ablation.started", "ablation.completed",
 }
 
 SEPARATOR = "-" * 60
+
+
+def _fmt(value, spec=".4f"):
+    """Format a number, tolerate None."""
+    return format(value, spec) if value is not None else "-"
 
 
 def _format_payload(event_type, payload):
     """Build a clean one-line summary of the most relevant payload fields."""
     p = payload
 
-    if event_type == "run.started":
-        return f"{p.get('model')} on {p.get('dataset')} | seed={p.get('seed')} | strategy={p.get('search_strategy')}"
-
-    if event_type == "epoch.completed":
-        return (f"epoch={p.get('epoch'):<4} "
-                f"loss={p.get('loss', 0):.4f}  "
-                f"val_loss={p.get('val_loss', 0):.4f}  "
-                f"val_acc={p.get('val_acc', 0):.4f}")
-
-    if event_type == "run.completed":
-        return (f"accuracy={p.get('accuracy', 0):.4f}  "
-                f"macro_f1={p.get('macro_f1', 0):.4f}  "
-                f"energy_wh={p.get('energy_wh', 0):.4f}")
-
-    if event_type == "run.failed":
-        return p.get("error", "unknown error")
-
-    if event_type == "inference.started":
-        return f"pass {p.get('pass_num')} of {p.get('total_passes')}"
-
-    if event_type == "inference.completed":
-        return (f"avg_time={p.get('avg_wall_time_s', 0):.3f}s  "
-                f"energy_wh={p.get('energy_wh', 0):.4f}")
-
-    if event_type == "inference.failed":
-        return p.get("error", "unknown error")
+    # ── search (search.py) ─────────────────────────────────────────────────────
+    if event_type == "search.started":
+        return f"strategy={p.get('strategy')} | seed={p.get('seed')}"
 
     if event_type == "search.trial":
-        return (f"trial={p.get('trial_num')}  "
-                f"val_acc={p.get('val_acc', 0):.4f}  "
-                f"params={p.get('params', {})}")
+        if p.get("status") == "failed":
+            return f"trial={p.get('trial'):<3} FAILED: {p.get('error')}"
+        return (f"trial={p.get('trial'):<3} "
+                f"val_macro_f1={_fmt(p.get('val_macro_f1'))}  "
+                f"energy_wh={_fmt(p.get('energy_wh'))}  "
+                f"config={p.get('config')}")
 
+    if event_type == "search.completed":
+        return (f"winner=trial {p.get('winner_trial')}  "
+                f"val_macro_f1={_fmt(p.get('val_macro_f1'))}  "
+                f"test_acc={_fmt(p.get('test_accuracy'))}  "
+                f"search_energy={_fmt(p.get('search_total_energy_wh'))} Wh  "
+                f"trials={p.get('search_n_trials')}")
+
+    if event_type == "search.failed":
+        return p.get("error", "unknown error")
+
+    # ── profiler phases (training.* from trainer, inference.* wraps passes) ────
+    if event_type in ("training.started", "inference.started"):
+        parts = []
+        if p.get("num_epochs"):
+            parts.append(f"max_epochs={p['num_epochs']}")
+        if p.get("n_passes"):
+            parts.append(f"passes={p['n_passes']}")
+        if p.get("n_test_nodes"):
+            parts.append(f"test_nodes={p['n_test_nodes']}")
+        if p.get("num_params"):
+            parts.append(f"params={p['num_params']:,}")
+        return "  ".join(parts) if parts else "started"
+
+    if event_type in ("training.completed", "inference.completed"):
+        return (f"wall={_fmt(p.get('wall_time_s'), '.2f')}s  "
+                f"energy_wh={_fmt(p.get('energy_wh'))}  "
+                f"peak_vram={_fmt(p.get('peak_vram_mb'), '.0f')}MB  "
+                f"avg_gpu={_fmt(p.get('avg_gpu_pct'), '.0f')}%")
+
+    if event_type in ("training.failed", "inference.failed"):
+        return p.get("error", "unknown error")
+
+    # ── per-step events ────────────────────────────────────────────────────────
+    if event_type == "epoch.completed":
+        return (f"epoch={p.get('epoch'):<4} "
+                f"loss={_fmt(p.get('loss'))}  "
+                f"val_loss={_fmt(p.get('val_loss'))}  "
+                f"lr={_fmt(p.get('lr'), '.1e')}")
+
+    if event_type == "inference.pass":
+        return f"pass={p.get('pass'):<3} latency={_fmt(p.get('latency_ms'), '.2f')} ms"
+
+    # ── inference summary (inference.py aggregates) ────────────────────────────
+    if event_type == "inference.summary":
+        return (f"p50={_fmt(p.get('latency_p50_ms'), '.2f')}ms  "
+                f"p95={_fmt(p.get('latency_p95_ms'), '.2f')}ms  "
+                f"throughput={_fmt(p.get('throughput_nodes_per_s'), '.0f')} nodes/s  "
+                f"energy_wh={_fmt(p.get('energy_wh'))}")
+
+    if event_type == "training.history":
+        h = p.get("history", [])
+        return f"winner trial={p.get('trial')} | {len(h)} epochs (full curve in log)"
+
+    # ── ablation (future) ──────────────────────────────────────────────────────
     if event_type == "ablation.started":
         return f"type={p.get('type')} | target={p.get('target')}"
 
