@@ -122,12 +122,6 @@ def run_inference(training_run_id: str, device=None) -> str:
 
         n_test_nodes = int(data["test_mask"].sum().item())
 
-        logger.log("inference.started", {
-            "training_run_id": training_run_id,
-            "n_passes":        config.INFERENCE_RUNS,
-            "n_test_nodes":    n_test_nodes,
-        })
-
         # ── warmup pass (CUDA init, kernel compilation — not measured) ─────────
         with torch.no_grad():
             model(data)
@@ -135,12 +129,17 @@ def run_inference(training_run_id: str, device=None) -> str:
             torch.cuda.synchronize()
 
         # ── measured passes, profiled as one session ───────────────────────────
+        # the Profiler itself logs inference.started / inference.completed
         latencies_ms = []
         with Profiler(
             run_id        = inference_id,
             logger        = logger,
             phase         = "inference",
-            extra_context = {"training_run_id": training_run_id},
+            extra_context = {
+                "training_run_id": training_run_id,
+                "n_passes":        config.INFERENCE_RUNS,
+                "n_test_nodes":    n_test_nodes,
+            },
         ) as prof:
             with torch.no_grad():
                 for i in range(config.INFERENCE_RUNS):
@@ -175,7 +174,7 @@ def run_inference(training_run_id: str, device=None) -> str:
         db.store_inference_metrics(inference_id, metrics)
         db.update_inference_status(inference_id, "completed")
 
-        logger.log("inference.completed", {
+        logger.log("inference.summary", {
             "latency_p50_ms":         metrics["latency_p50_ms"],
             "latency_p95_ms":         metrics["latency_p95_ms"],
             "throughput_nodes_per_s": metrics["throughput_nodes_per_s"],
