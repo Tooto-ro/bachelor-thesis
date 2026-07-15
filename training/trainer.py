@@ -108,6 +108,7 @@ def train_model(model, data: dict, hyperparams: dict,
     patience_counter  = 0
     best_state        = None
     best_val_metrics  = {}
+    history           = []   # per-epoch record, returned to caller (not stored in DB)
 
     with Profiler(
         run_id        = run_id,
@@ -149,6 +150,13 @@ def train_model(model, data: dict, hyperparams: dict,
             # LR decay protocol: halve LR when val loss plateaus
             scheduler.step(val_loss)
             current_lr = optimizer.param_groups[0]["lr"]
+
+            history.append({
+                "epoch":    epoch,
+                "loss":     round(loss.item(), 6),
+                "val_loss": round(val_loss, 6),
+                "lr":       current_lr,
+            })
 
             if logger:
                 logger.log("epoch.completed", {
@@ -192,5 +200,6 @@ def train_model(model, data: dict, hyperparams: dict,
         "num_params":        num_params,
         "val_accuracy":      best_val_metrics.get("accuracy"),
         "val_macro_f1":      best_val_metrics.get("macro_f1"),
+        "history":           history,   # filtered out by the DB allowlist
     }
     return metrics

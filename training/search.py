@@ -240,6 +240,13 @@ def run_search(model_name: str, dataset_name: str,
             "search_total_energy_wh": round(total_energy_wh, 6),
             "search_n_trials": n_trials_run,
         })
+        # the winner's full per-epoch curve (loss/val_loss/lr) in ONE event —
+        # losers' histories are discarded
+        logger.log("training.history", {
+            "trial":   best["trial"],
+            "config":  best["config"],
+            "history": best["metrics"].get("history", []),
+        })
         logger.flush()
         logger.close()
         return run_id
