@@ -48,13 +48,16 @@ from datasets.relational import to_relational_input
 
 # model name -> class. Grows as models are implemented.
 from models.gcn import GCN
+from models.graphsage import GraphSAGE
+from models.gat import GAT
+from models.rgcn import RGCN
 
 MODEL_REGISTRY = {
-    "gcn": GCN,
-    # "graphsage": GraphSAGE,
-    # "gat":       GAT,
-    # "rgcn":      RGCN,
-    # "rgat":      RGAT,
+    "gcn":       GCN,
+    "graphsage": GraphSAGE,
+    "gat":       GAT,
+    "rgcn":      RGCN,
+    # "rgat":    RGAT,
 }
 
 
@@ -83,6 +86,10 @@ def _build_model(model_name: str, data: dict, hp: dict):
     )
     if "num_relations" in data:          # relational models need it
         kwargs["num_relations"] = data["num_relations"]
+    # model-specific searchable extras (e.g. GAT heads)
+    for key in config.MODEL_SEARCH_EXTRAS.get(model_name, {}):
+        if key in hp:
+            kwargs[key] = hp[key]
     return cls(**kwargs)
 
 
@@ -123,7 +130,8 @@ def run_search(model_name: str, dataset_name: str,
     try:
         torch.manual_seed(seed)
         data  = _prepare_data(model_name, dataset_name)
-        space = config.GNN_SEARCH_SPACE
+        space = {**config.GNN_SEARCH_SPACE,
+                 **config.MODEL_SEARCH_EXTRAS.get(model_name, {})}
 
         logger.log("search.started", {
             "strategy": strategy, "seed": seed, "space": {
