@@ -51,6 +51,9 @@ from models.gcn import GCN
 from models.graphsage import GraphSAGE
 from models.gat import GAT
 from models.rgcn import RGCN
+from training.kge_trainer import (train_kge_model, build_kge_model,
+                                  KGE_MODEL_REGISTRY)
+from datasets.kge import to_kge_input
 
 MODEL_REGISTRY = {
     "gcn":       GCN,
@@ -58,18 +61,21 @@ MODEL_REGISTRY = {
     "gat":       GAT,
     "rgcn":      RGCN,
     # "rgat":    RGAT,
+    **KGE_MODEL_REGISTRY,     # transe / distmult / complex (trained via
+                              # train_kge_model, dispatched in run_trial)
 }
 
 
 # ── data preparation per model family ──────────────────────────────────────────
-def _prepare_data(model_name: str, dataset_name: str) -> dict:
+def _prepare_data(model_name: str, dataset_name: str, seed: int = 42) -> dict:
     result = load(dataset_name)
     if model_name in config.HOMOGENEOUS_MODELS:
         return to_homogeneous_input(result)
     if model_name in config.RELATIONAL_MODELS:
         return to_relational_input(result)
-    raise ValueError(f"run_search only handles GNN models, got '{model_name}' "
-                     f"(KGE models use the separate kge_trainer)")
+    if model_name in config.KGE_MODELS:
+        return to_kge_input(result, seed=seed)
+    raise ValueError(f"Unknown model family for '{model_name}'")
 
 
 def _build_model(model_name: str, data: dict, hp: dict):
@@ -129,8 +135,12 @@ def run_search(model_name: str, dataset_name: str,
 
     try:
         torch.manual_seed(seed)
-        data  = _prepare_data(model_name, dataset_name)
-        space = {**config.GNN_SEARCH_SPACE,
+        data = _prepare_data(model_name, dataset_name, seed=seed)
+        if model_name in config.KGE_MODELS:
+            base_space = config.KGE_SEARCH_SPACE
+        else:
+            base_space = config.GNN_SEARCH_SPACE
+        space = {**base_space,
                  **config.MODEL_SEARCH_EXTRAS.get(model_name, {})}
 
         logger.log("search.started", {
@@ -155,10 +165,16 @@ def run_search(model_name: str, dataset_name: str,
             trial_id = f"{run_id}_trial_{trial_idx:03d}"
             torch.manual_seed(seed)              # same init for every config
             try:
-                model   = _build_model(model_name, data, hp)
-                metrics = train_model(model, data, hyperparams=hp,
-                                      run_id=trial_id, logger=None,
-                                      device=device)
+                if model_name in config.KGE_MODELS:
+                    model   = build_kge_model(model_name, data, hp)
+                    metrics = train_kge_model(model, data, hyperparams=hp,
+                                              run_id=trial_id, logger=None,
+                                              device=device)
+                else:
+                    model   = _build_model(model_name, data, hp)
+                    metrics = train_model(model, data, hyperparams=hp,
+                                          run_id=trial_id, logger=None,
+                                          device=device)
             except KeyboardInterrupt:
                 raise                             # escapes to search level
             except Exception as e:
