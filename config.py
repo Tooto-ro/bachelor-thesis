@@ -96,25 +96,24 @@ MODEL_SEARCH_EXTRAS = {
     "gat": {"heads": [2, 4, 8]},           # attention heads
 }
 
-# KGE phase 1 — embedding training
-KGE_EMBEDDING_SEARCH_SPACE = {
-    "lr":           [1e-3, 1e-4],
-    "embedding_dim":[64, 128, 256],
-    "margin":       [1.0, 2.0],           # margin for margin ranking loss
-    "neg_samples":  [1, 5],               # negative samples per positive triple
-    "weight_decay": [0.0, 1e-5],
+# KGE search: one trial = phase 1 (embeddings) + phase 2 (MLP classifier),
+# searched jointly. Grid size 2*3*2*2*2 = 48 — same as the GNN grid.
+KGE_SEARCH_SPACE = {
+    "lr":            [1e-3, 1e-4],         # phase-1 embedding lr
+    "embedding_dim": [64, 128, 256],
+    "mlp_lr":        [1e-3, 1e-4],         # phase-2 classifier lr
+    "mlp_hidden":    [64, 128],
+    "mlp_dropout":   [0.3, 0.5],
 }
 
-# KGE phase 2 — MLP classifier on frozen embeddings
-KGE_MLP_SEARCH_SPACE = {
-    "lr":          [1e-3, 1e-4],
-    "hidden_dim":  [64, 128],
-    "dropout":     [0.3, 0.5],
-    "weight_decay":[0.0, 1e-5],
-}
+# fixed KGE constants (not searched — kept comparable across models;
+# make searchable later via the KGE space if needed)
+KGE_BATCH_SIZE  = 1024                     # phase-1 minibatch size
+KGE_NEG_PER_POS = 1                        # negatives per positive triple
+KGE_MARGIN      = 1.0                      # TransE margin ranking loss
 
 # Number of trials for random and Bayesian search
-RANDOM_SEARCH_TRIALS  = 20
+RANDOM_SEARCH_TRIALS  = 2
 BAYESIAN_SEARCH_TRIALS = 30
 
 # training

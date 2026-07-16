@@ -43,6 +43,9 @@ from models.gcn import GCN
 from models.graphsage import GraphSAGE
 from models.gat import GAT
 from models.rgcn import RGCN
+from training.kge_trainer import (build_kge_model, KGEClassifier, MLP,
+                                  KGE_MODEL_REGISTRY)
+from datasets.kge import to_kge_input
 
 MODEL_REGISTRY = {
     "gcn":       GCN,
@@ -50,16 +53,19 @@ MODEL_REGISTRY = {
     "gat":       GAT,
     "rgcn":      RGCN,
     # "rgat":    RGAT,
+    **KGE_MODEL_REGISTRY,
 }
 
 
-def _prepare_data(model_name: str, dataset_name: str) -> dict:
+def _prepare_data(model_name: str, dataset_name: str, seed: int = 42) -> dict:
     result = load(dataset_name)
     if model_name in config.HOMOGENEOUS_MODELS:
         return to_homogeneous_input(result)
     if model_name in config.RELATIONAL_MODELS:
         return to_relational_input(result)
-    raise ValueError(f"run_inference only handles GNN models, got '{model_name}'")
+    if model_name in config.KGE_MODELS:
+        return to_kge_input(result, seed=seed)
+    raise ValueError(f"Unknown model family for '{model_name}'")
 
 
 def _build_model(model_name: str, data: dict, hp: dict):
@@ -118,12 +124,28 @@ def run_inference(training_run_id: str, device=None) -> str:
 
     try:
         # ── rebuild model from DB hyperparams + checkpoint ─────────────────────
-        data  = _prepare_data(model_name, dataset_name)
+        data  = _prepare_data(model_name, dataset_name,
+                              seed=training["seed"])
         data  = _move_to_device(data, device)
 
-        model = _build_model(model_name, data, hyperparams)
         state = torch.load(ckpt_path, map_location=device, weights_only=False)
-        model.load_state_dict(state)
+
+        if model_name in config.KGE_MODELS:
+            # frozen embeddings + MLP head, wrapped so forward(data) works
+            kge = build_kge_model(model_name, data, hyperparams)
+            kge.load_state_dict(state["kge"])
+            emb_dim = kge.entity_embedding.weight.shape[1]
+            mlp = MLP(emb_dim,
+                      hyperparams.get("mlp_hidden", 64),
+                      data["num_classes"],
+                      hyperparams.get("mlp_dropout", 0.5))
+            mlp.load_state_dict(state["mlp"])
+            model = KGEClassifier(kge, mlp,
+                                  data["target_offset"], data["n_target"])
+        else:
+            model = _build_model(model_name, data, hyperparams)
+            model.load_state_dict(state)
+
         model = model.to(device)
         model.eval()
 
