@@ -89,6 +89,13 @@ GNN_SEARCH_SPACE = {
     "weight_decay":[0.0, 1e-5],            # L2 regularisation
 }
 
+# model-specific searchable hyperparameters, merged into GNN_SEARCH_SPACE
+# by the search for the model at hand. Add e.g. "rgcn": {"num_bases": [...]}
+# here to make further architecture knobs searchable.
+MODEL_SEARCH_EXTRAS = {
+    "gat": {"heads": [2, 4, 8]},           # attention heads
+}
+
 # KGE phase 1 — embedding training
 KGE_EMBEDDING_SEARCH_SPACE = {
     "lr":           [1e-3, 1e-4],
