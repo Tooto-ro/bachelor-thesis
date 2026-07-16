@@ -40,13 +40,16 @@ from datasets.relational import to_relational_input
 
 # model name -> class (kept in sync with training/search.py)
 from models.gcn import GCN
+from models.graphsage import GraphSAGE
+from models.gat import GAT
+from models.rgcn import RGCN
 
 MODEL_REGISTRY = {
-    "gcn": GCN,
-    # "graphsage": GraphSAGE,
-    # "gat":       GAT,
-    # "rgcn":      RGCN,
-    # "rgat":      RGAT,
+    "gcn":       GCN,
+    "graphsage": GraphSAGE,
+    "gat":       GAT,
+    "rgcn":      RGCN,
+    # "rgat":    RGAT,
 }
 
 
@@ -73,6 +76,10 @@ def _build_model(model_name: str, data: dict, hp: dict):
     )
     if "num_relations" in data:
         kwargs["num_relations"] = data["num_relations"]
+    # model-specific extras stored in the winning hyperparams (e.g. GAT heads)
+    for key in config.MODEL_SEARCH_EXTRAS.get(model_name, {}):
+        if key in hp:
+            kwargs[key] = hp[key]
     return cls(**kwargs)
 
 
