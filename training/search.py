@@ -51,16 +51,18 @@ from models.gcn import GCN
 from models.graphsage import GraphSAGE
 from models.gat import GAT
 from models.rgcn import RGCN
+from models.hgt import HGT
 from training.kge_trainer import (train_kge_model, build_kge_model,
                                   KGE_MODEL_REGISTRY)
 from datasets.kge import to_kge_input
+from datasets.hetero import to_hetero_input
 
 MODEL_REGISTRY = {
     "gcn":       GCN,
     "graphsage": GraphSAGE,
     "gat":       GAT,
     "rgcn":      RGCN,
-    # "rgat":    RGAT,
+    "hgt":       HGT,
     **KGE_MODEL_REGISTRY,     # transe / distmult / complex (trained via
                               # train_kge_model, dispatched in run_trial)
 }
@@ -73,6 +75,8 @@ def _prepare_data(model_name: str, dataset_name: str, seed: int = 42) -> dict:
         return to_homogeneous_input(result)
     if model_name in config.RELATIONAL_MODELS:
         return to_relational_input(result)
+    if model_name in config.HETERO_MODELS:
+        return to_hetero_input(result)
     if model_name in config.KGE_MODELS:
         return to_kge_input(result, seed=seed)
     raise ValueError(f"Unknown model family for '{model_name}'")
@@ -83,15 +87,27 @@ def _build_model(model_name: str, data: dict, hp: dict):
     if cls is None:
         raise ValueError(f"Model '{model_name}' not in MODEL_REGISTRY "
                          f"(implemented: {list(MODEL_REGISTRY)})")
-    kwargs = dict(
-        in_dim     = data["d_max"],
-        hidden_dim = hp.get("hidden_dim", 64),
-        out_dim    = data["num_classes"],
-        num_layers = hp.get("num_layers", 2),
-        dropout    = hp.get("dropout", 0.5),
-    )
-    if "num_relations" in data:          # relational models need it
-        kwargs["num_relations"] = data["num_relations"]
+    if model_name in config.HETERO_MODELS:
+        # native-hetero constructor: per-type dims + metadata, no in_dim
+        kwargs = dict(
+            feat_dims  = data["feat_dims"],
+            hidden_dim = hp.get("hidden_dim", 64),
+            out_dim    = data["num_classes"],
+            metadata   = data["metadata"],
+            target     = data["target"],
+            num_layers = hp.get("num_layers", 2),
+            dropout    = hp.get("dropout", 0.5),
+        )
+    else:
+        kwargs = dict(
+            in_dim     = data["d_max"],
+            hidden_dim = hp.get("hidden_dim", 64),
+            out_dim    = data["num_classes"],
+            num_layers = hp.get("num_layers", 2),
+            dropout    = hp.get("dropout", 0.5),
+        )
+        if "num_relations" in data:          # relational models need it
+            kwargs["num_relations"] = data["num_relations"]
     # model-specific searchable extras (e.g. GAT heads)
     for key in config.MODEL_SEARCH_EXTRAS.get(model_name, {}):
         if key in hp:

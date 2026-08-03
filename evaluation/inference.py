@@ -43,16 +43,18 @@ from models.gcn import GCN
 from models.graphsage import GraphSAGE
 from models.gat import GAT
 from models.rgcn import RGCN
+from models.hgt import HGT
 from training.kge_trainer import (build_kge_model, KGEClassifier, MLP,
                                   KGE_MODEL_REGISTRY)
 from datasets.kge import to_kge_input
+from datasets.hetero import to_hetero_input
 
 MODEL_REGISTRY = {
     "gcn":       GCN,
     "graphsage": GraphSAGE,
     "gat":       GAT,
     "rgcn":      RGCN,
-    # "rgat":    RGAT,
+    "hgt":       HGT,
     **KGE_MODEL_REGISTRY,
 }
 
@@ -63,6 +65,8 @@ def _prepare_data(model_name: str, dataset_name: str, seed: int = 42) -> dict:
         return to_homogeneous_input(result)
     if model_name in config.RELATIONAL_MODELS:
         return to_relational_input(result)
+    if model_name in config.HETERO_MODELS:
+        return to_hetero_input(result)
     if model_name in config.KGE_MODELS:
         return to_kge_input(result, seed=seed)
     raise ValueError(f"Unknown model family for '{model_name}'")
@@ -73,15 +77,26 @@ def _build_model(model_name: str, data: dict, hp: dict):
     if cls is None:
         raise ValueError(f"Model '{model_name}' not in MODEL_REGISTRY "
                          f"(implemented: {list(MODEL_REGISTRY)})")
-    kwargs = dict(
-        in_dim     = data["d_max"],
-        hidden_dim = hp.get("hidden_dim", 64),
-        out_dim    = data["num_classes"],
-        num_layers = hp.get("num_layers", 2),
-        dropout    = hp.get("dropout", 0.5),
-    )
-    if "num_relations" in data:
-        kwargs["num_relations"] = data["num_relations"]
+    if model_name in config.HETERO_MODELS:
+        kwargs = dict(
+            feat_dims  = data["feat_dims"],
+            hidden_dim = hp.get("hidden_dim", 64),
+            out_dim    = data["num_classes"],
+            metadata   = data["metadata"],
+            target     = data["target"],
+            num_layers = hp.get("num_layers", 2),
+            dropout    = hp.get("dropout", 0.5),
+        )
+    else:
+        kwargs = dict(
+            in_dim     = data["d_max"],
+            hidden_dim = hp.get("hidden_dim", 64),
+            out_dim    = data["num_classes"],
+            num_layers = hp.get("num_layers", 2),
+            dropout    = hp.get("dropout", 0.5),
+        )
+        if "num_relations" in data:
+            kwargs["num_relations"] = data["num_relations"]
     # model-specific extras stored in the winning hyperparams (e.g. GAT heads)
     for key in config.MODEL_SEARCH_EXTRAS.get(model_name, {}):
         if key in hp:
@@ -90,8 +105,17 @@ def _build_model(model_name: str, data: dict, hp: dict):
 
 
 def _move_to_device(data: dict, device) -> dict:
-    return {k: (v.to(device) if torch.is_tensor(v) else v)
-            for k, v in data.items()}
+    """Tensors to device, including inside nested dicts (HGT's x_dict)."""
+    moved = {}
+    for k, v in data.items():
+        if torch.is_tensor(v):
+            moved[k] = v.to(device)
+        elif isinstance(v, dict):
+            moved[k] = {kk: (vv.to(device) if torch.is_tensor(vv) else vv)
+                        for kk, vv in v.items()}
+        else:
+            moved[k] = v
+    return moved
 
 
 def run_inference(training_run_id: str, device=None) -> str:

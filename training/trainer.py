@@ -33,10 +33,17 @@ from evaluation.metrics import compute_metrics
 
 
 def _move_to_device(data: dict, device) -> dict:
-    """Return a copy of the data dict with every tensor moved to device."""
+    """Copy of the data dict with every tensor moved to device — including
+    tensors inside nested dicts (x_dict / edge_index_dict for HGT)."""
     moved = {}
     for k, v in data.items():
-        moved[k] = v.to(device) if torch.is_tensor(v) else v
+        if torch.is_tensor(v):
+            moved[k] = v.to(device)
+        elif isinstance(v, dict):
+            moved[k] = {kk: (vv.to(device) if torch.is_tensor(vv) else vv)
+                        for kk, vv in v.items()}
+        else:
+            moved[k] = v
     return moved
 
 

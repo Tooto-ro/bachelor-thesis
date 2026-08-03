@@ -64,9 +64,11 @@ DATASET_NUM_CLASSES = {
 # models
 # Grouped by family for analysis layer
 HOMOGENEOUS_MODELS  = ["gcn", "graphsage", "gat"]
-RELATIONAL_MODELS   = ["rgcn", "rgat"]
+RELATIONAL_MODELS   = ["rgcn"]
+HETERO_MODELS       = ["hgt"]              # native HeteroData, no flattening
 KGE_MODELS          = ["transe", "distmult", "complex"]
-MODELS              = HOMOGENEOUS_MODELS + RELATIONAL_MODELS + KGE_MODELS
+MODELS              = (HOMOGENEOUS_MODELS + RELATIONAL_MODELS
+                       + HETERO_MODELS + KGE_MODELS)
 
 # search strategies
 SEARCH_STRATEGIES = ["grid", "random", "bayesian"]
@@ -94,6 +96,7 @@ GNN_SEARCH_SPACE = {
 # here to make further architecture knobs searchable.
 MODEL_SEARCH_EXTRAS = {
     "gat": {"heads": [2, 4, 8]},           # attention heads
+    "hgt": {"heads": [2, 4, 8]},           # matches GAT for family symmetry
 }
 
 # KGE search: one trial = phase 1 (embeddings) + phase 2 (MLP classifier),
@@ -113,8 +116,8 @@ KGE_NEG_PER_POS = 1                        # negatives per positive triple
 KGE_MARGIN      = 1.0                      # TransE margin ranking loss
 
 # Number of trials for random and Bayesian search
-RANDOM_SEARCH_TRIALS  = 2
-BAYESIAN_SEARCH_TRIALS = 30
+RANDOM_SEARCH_TRIALS  = 5 #30
+BAYESIAN_SEARCH_TRIALS = 5 #40
 
 # training
 MAX_EPOCHS              = 200          # hard safety ceiling (protocol normally stops via LR decay)
