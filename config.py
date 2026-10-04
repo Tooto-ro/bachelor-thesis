@@ -5,7 +5,8 @@ load_dotenv()
 
 # environment
 # Which environment this process is running in. Set via .env per machine.
-# Must be a key in ENVIRONMENTS below.
+# Must be a key in ENVIRONMENTS below. Experiments run on VSC-5 only;
+# "local" is for development / smoke tests on the laptop.
 ENV_LABEL = os.getenv("ENV_LABEL", "local")
 
 # Per-environment energy accounting.
@@ -19,11 +20,10 @@ ENV_LABEL = os.getenv("ENV_LABEL", "local")
 # Because energy_wh is the ground-truth stored measurement, CO2 can always be
 # recomputed when better PUE / carbon figures arrive — no re-runs needed.
 #
-# Adding a new environment = one new entry here (plus ENV_LABEL in that .env).
-# NOTE: pue values are placeholders pending real figures from facility operators.
+# NOTE: vsc5 values are placeholders pending real figures from the operators.
 ENVIRONMENTS = {
     "local": {
-        # personal machine: no datacenter cooling, Austrian residential grid.
+        # development only: laptop, no datacenter cooling, Austrian grid.
         "pue":              1.00,
         "carbon_intensity": 0.110,   # gCO2/Wh, Austria grid avg (hydro-heavy) — verify
         "description":      "Local Windows machine, RTX 5070 (whole-GPU power, incl. background)",
@@ -34,23 +34,16 @@ ENVIRONMENTS = {
         "carbon_intensity": 0.110,   # placeholder — request sourcing from VSC-5
         "description":      "VSC-5 HPC, NVIDIA A40, exclusive SLURM node",
     },
-    "uni": {
-        # university cluster, air-cooled (higher PUE), 20-series GPUs.
-        "pue":              1.50,    # placeholder — request actual figure from cluster admins
-        "carbon_intensity": 0.110,   # placeholder — request sourcing from cluster admins
-        "description":      "University cluster, RTX 20-series, exclusive node",
-    },
 }
 
 # datasets
-DATASETS = ["dblp", "acm", "imdb", "ogb-mag"]
+DATASETS = ["dblp", "acm", "imdb"]
 
 # Target node type per dataset — classify target
 DATASET_TARGET_NODE = {
     "dblp":    "author",
     "acm":     "paper",
     "imdb":    "movie",
-    "ogb-mag": "paper",
 }
 
 # Number of classes per dataset
@@ -58,7 +51,6 @@ DATASET_NUM_CLASSES = {
     "dblp":    4,
     "acm":     3,
     "imdb":    3,
-    "ogb-mag": 349,
 }
 
 # models
@@ -72,6 +64,9 @@ MODELS              = (HOMOGENEOUS_MODELS + RELATIONAL_MODELS
 
 # search strategies
 SEARCH_STRATEGIES = ["grid", "random", "bayesian"]
+# 'reuse' = no search: borrow the best-val clean winner's config (Tier-1
+# ablation studies). Valid for train, but not itself a search strategy.
+ALL_STRATEGIES = SEARCH_STRATEGIES + ["reuse"]
 
 # seeds
 SEEDS = [42, 123, 456]
@@ -134,10 +129,23 @@ LR_MIN            = 1e-6               # training stops when LR decays below thi
 # inference
 INFERENCE_RUNS = 10                    # forward passes per trained model
 
+# smoke-test mode (set by slurm/smoke.slurm): tiny budgets that only prove
+# the cluster path works end to end — never used for thesis results
+if os.getenv("THESIS_SMOKE") == "1":
+    RANDOM_SEARCH_TRIALS   = 2
+    BAYESIAN_SEARCH_TRIALS = 2
+    MAX_EPOCHS             = 5
+
 # paths
-DATA_CACHE_DIR  = "data/cache"         # processed datasets and splits cached here
-CHECKPOINT_DIR  = "checkpoints"        # model checkpoints saved here
-LOG_DIR         = "logs"               # local fallback logs (not S3)
+# DATA_ROOT is the base for everything a run reads or writes. Default "."
+# (project root) keeps the laptop behaviour; on VSC set it in .env to an
+# absolute path on $DATA, e.g. /gpfs/data/fs12345/<user>/thesis
+DATA_ROOT       = os.getenv("DATA_ROOT", ".")
+DATA_RAW_DIR    = os.path.join(DATA_ROOT, "data", "raw")     # dataset downloads
+DATA_CACHE_DIR  = os.path.join(DATA_ROOT, "data", "cache")   # cached splits
+CHECKPOINT_DIR  = os.path.join(DATA_ROOT, "checkpoints")     # model checkpoints
+LOG_DIR         = os.path.join(DATA_ROOT, "logs")            # log events (local backend)
+RESULTS_DIR     = os.path.join(DATA_ROOT, "results")         # run records (files backend)
 
 # green AI constants
 EU_CARBON_INTENSITY_GCO2_PER_WH = 0.276   # gCO2eq per Wh, EU grid average
@@ -147,9 +155,14 @@ US_CARBON_INTENSITY_GCO2_PER_WH = 0.386   # gCO2eq per Wh, US grid average (for 
 PROFILER_SAMPLE_INTERVAL_S = 0.2      # background thread sampling interval in seconds
 
 # database
+# DB_BACKEND: "postgres" (laptop analysis) or "files" (cluster — one JSON per
+# run under RESULTS_DIR, loaded into Postgres later with sync.py)
+DB_BACKEND   = os.getenv("DB_BACKEND", "postgres")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 # s3 / logging
+# LOG_BACKEND: "local" (JSON files under LOG_DIR — cluster default) or "s3"
+LOG_BACKEND     = os.getenv("LOG_BACKEND", "local")
 S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", None)   # None = real AWS
 S3_BUCKET       = os.getenv("S3_BUCKET", "thesis-logs")
 AWS_REGION      = os.getenv("AWS_REGION", "us-east-1")

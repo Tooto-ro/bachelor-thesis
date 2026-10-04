@@ -14,9 +14,15 @@ import config
 import db
 
 
+@pytest.fixture(autouse=True)
+def postgres_backend(monkeypatch):
+    """These tests exercise the Postgres backend regardless of .env."""
+    monkeypatch.setattr(config, "DB_BACKEND", "postgres")
+
+
 @pytest.fixture(scope="module", autouse=True)
 def ensure_schema():
-    db.create_schema()
+    db._pg_create_schema()
 
 
 @pytest.fixture
@@ -63,7 +69,7 @@ def test_training_status_updates(created_training_ids):
 
 
 def test_training_failed_with_error(created_training_ids):
-    run_id = _make_training(created_training_ids, model="rgat", dataset="ogb-mag")
+    run_id = _make_training(created_training_ids, model="hgt", dataset="imdb")
     db.update_training_status(run_id, "failed", error_message="CUDA out of memory")
     row = db.get_training_run(run_id)
     assert row["status"] == "failed"
@@ -230,9 +236,3 @@ def test_inference_requires_valid_training_run():
     import psycopg2
     with pytest.raises(psycopg2.errors.ForeignKeyViolation):
         db.create_inference_run(training_run_id=str(uuid.uuid4()))
-
-
-# ── optuna ─────────────────────────────────────────────────────────────────────
-
-def test_optuna_storage_string():
-    assert db.get_optuna_storage() == config.DATABASE_URL

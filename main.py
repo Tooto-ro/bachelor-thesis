@@ -56,9 +56,11 @@ def cmd_train(args) -> int:
         return 2
 
     from training.search import run_search
-    print(f"TRAIN {_cell_str(args)}")
+    abl = f" ablation={args.ablation}" if args.ablation else ""
+    print(f"TRAIN {_cell_str(args)}{abl}")
     try:
-        run_id = run_search(args.model, args.dataset, args.strategy, args.seed)
+        run_id = run_search(args.model, args.dataset, args.strategy,
+                            args.seed, ablation=args.ablation)
     except KeyboardInterrupt:
         print("\nInterrupted.")
         return 1
@@ -101,6 +103,13 @@ def _resolve_training_run(args) -> str | None:
         search_strategy=args.strategy, seed=args.seed,
         status="completed",
     )
+    # match the ablation spec: --ablation given -> that spec; absent -> clean
+    if args.ablation:
+        from experiments.ablations import parse_spec
+        want = parse_spec(args.ablation)
+        rows = [r for r in rows if r["ablation"] == want]
+    else:
+        rows = [r for r in rows if r["ablation"] is None]
     if not rows:
         print(f"No completed training run for {_cell_str(args)} — train it first.")
         return None
@@ -207,9 +216,12 @@ def build_parser() -> argparse.ArgumentParser:
     def add_cell_flags(sp, required: bool):
         sp.add_argument("--model",    choices=config.MODELS, required=required)
         sp.add_argument("--dataset",  choices=config.DATASETS, required=required)
-        sp.add_argument("--strategy", choices=config.SEARCH_STRATEGIES,
+        sp.add_argument("--strategy", choices=config.ALL_STRATEGIES,
                         required=required)
         sp.add_argument("--seed",     type=int, required=required)
+        sp.add_argument("--ablation", default=None,
+                        help="ablation spec, e.g. 'sparsify:0.25' or "
+                             "'remove_edge_type:author-paper'")
 
     sp_train = sub.add_parser("train", help="hyperparameter search for one cell")
     add_cell_flags(sp_train, required=True)

@@ -1,9 +1,9 @@
 """
 tests/test_logger.py
-Integration tests for logger.py — requires a running MinIO (or S3).
+Tests for logger.py.
 
-Each test creates a unique run_id, fires events, then cleans up the S3
-objects it created in teardown.
+S3 tests require a running MinIO (or S3) and clean up the objects they
+create. Local-backend tests write to a temporary folder and need nothing.
 """
 
 import uuid
@@ -29,8 +29,9 @@ def s3_client():
 
 
 @pytest.fixture
-def logger_and_cleanup(s3_client):
-    """Create a logger with a unique run_id, clean up its S3 objects after."""
+def logger_and_cleanup(s3_client, monkeypatch):
+    """Create an S3 logger with a unique run_id, clean up its objects after."""
+    monkeypatch.setattr(config, "LOG_BACKEND", "s3")
     run_id = str(uuid.uuid4())
     model, dataset = "gcn", "dblp"
     logger = Logger(run_id=run_id, model=model, dataset=dataset)
@@ -116,3 +117,51 @@ def test_key_structure(s3_client, logger_and_cleanup):
     assert key.startswith(f"logs/{model}/{dataset}/{run_id}/")
     assert key.endswith(".json")
     assert "run_started" in key
+
+# ── local backend (the cluster path) ───────────────────────────────────────────
+
+@pytest.fixture
+def local_logger(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "LOG_BACKEND", "local")
+    monkeypatch.setattr(config, "LOG_DIR", str(tmp_path))
+    run_id = str(uuid.uuid4())
+    logger = Logger(run_id=run_id, model="gcn", dataset="dblp")
+    yield logger, tmp_path / "gcn" / "dblp" / run_id
+    logger.close()
+
+
+def test_local_one_file_per_event(local_logger):
+    logger, run_dir = local_logger
+    logger.log("run.started", {"seed": 42})
+    for epoch in range(3):
+        logger.log("epoch.completed", {"epoch": epoch, "loss": 0.5})
+    logger.flush()
+    assert len(list(run_dir.glob("*.json"))) == 4
+
+
+def test_local_same_layout_as_s3_keys(local_logger):
+    logger, run_dir = local_logger
+    logger.log("run.started", {})
+    logger.flush()
+    name = next(run_dir.glob("*.json")).name
+    assert name.startswith("000000_")
+    assert name.endswith("_run_started.json")
+
+
+def test_local_event_content(local_logger):
+    logger, run_dir = local_logger
+    logger.log("run.started", {"seed": 42, "lr": 0.01})
+    logger.flush()
+    data = json.loads(next(run_dir.glob("*.json")).read_text(encoding="utf-8"))
+    assert data["event_type"] == "run.started"
+    assert data["seed"] == 42
+    assert "timestamp" in data
+
+
+def test_local_backend_needs_no_s3(monkeypatch, tmp_path):
+    """Local backend must not create an S3 client at all."""
+    monkeypatch.setattr(config, "LOG_BACKEND", "local")
+    monkeypatch.setattr(config, "LOG_DIR", str(tmp_path))
+    logger = Logger(run_id="x", model="gcn", dataset="dblp")
+    assert not hasattr(logger, "_s3")
+    logger.close()

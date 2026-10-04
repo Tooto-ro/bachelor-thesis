@@ -48,6 +48,7 @@ from training.kge_trainer import (build_kge_model, KGEClassifier, MLP,
                                   KGE_MODEL_REGISTRY)
 from datasets.kge import to_kge_input
 from datasets.hetero import to_hetero_input
+from experiments.ablations import apply_ablation
 
 MODEL_REGISTRY = {
     "gcn":       GCN,
@@ -59,8 +60,11 @@ MODEL_REGISTRY = {
 }
 
 
-def _prepare_data(model_name: str, dataset_name: str, seed: int = 42) -> dict:
+def _prepare_data(model_name: str, dataset_name: str, seed: int = 42,
+                  ablation_spec: dict = None) -> dict:
     result = load(dataset_name)
+    if ablation_spec:
+        apply_ablation(result, ablation_spec, seed=seed)
     if model_name in config.HOMOGENEOUS_MODELS:
         return to_homogeneous_input(result)
     if model_name in config.RELATIONAL_MODELS:
@@ -148,8 +152,10 @@ def run_inference(training_run_id: str, device=None) -> str:
 
     try:
         # ── rebuild model from DB hyperparams + checkpoint ─────────────────────
+        # re-apply the SAME ablation the model was trained on
         data  = _prepare_data(model_name, dataset_name,
-                              seed=training["seed"])
+                              seed=training["seed"],
+                              ablation_spec=training.get("ablation"))
         data  = _move_to_device(data, device)
 
         state = torch.load(ckpt_path, map_location=device, weights_only=False)

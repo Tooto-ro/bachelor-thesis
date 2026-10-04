@@ -1,17 +1,20 @@
 """
-db.py — PostgreSQL interface for experiment runs.
+db.py — storage interface for experiment runs.
 
-All other modules interact with the database through this file only.
-Nothing else should import psycopg2 or sqlalchemy directly.
+All other modules interact with run storage through this file only.
+Two interchangeable backends, selected by config.DB_BACKEND (.env):
 
-Two tables:
-    training  — one row per trained model. For searched runs this is the
-                WINNING model of a hyperparameter search; the search's total
-                cost is recorded in the search_* columns. Ablation runs are
-                normal training rows with the ablation column populated.
-    inference — one row per inference measurement session (the aggregate of
-                INFERENCE_RUNS forward passes) on a trained model. Linked to
-                its training row via training_run_id.
+    postgres — two tables (training, inference) in PostgreSQL. Used on the
+               laptop for analysis.
+    files    — one JSON file per record under config.RESULTS_DIR:
+                   results/training/<run_id>.json
+                   results/inference/<inference_id>.json
+               Used on the cluster (no database server available). Each job
+               writes only its own files, so parallel jobs never conflict.
+               sync.py later loads these files into Postgres (same ids).
+
+Both backends expose the same functions and return rows as plain dicts with
+the same keys, so search/inference/main never know which one is active.
 
 Usage:
     run_id = create_training_run(model="gcn", dataset="dblp", ...)
@@ -25,9 +28,11 @@ Usage:
 """
 
 import json
-import psycopg2
-from psycopg2.extras import RealDictCursor
+import os
+import uuid
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
 
 import config
 
@@ -43,6 +48,8 @@ TRAINING_METRIC_COLUMNS = {
     "roc_auc",
     "convergence_epoch",
     "train_val_gap",
+    "val_accuracy",
+    "val_macro_f1",
     # resource
     "wall_time_s",
     "time_per_epoch_s",
@@ -70,10 +77,41 @@ INFERENCE_METRIC_COLUMNS = {
     "wall_time_s",
 }
 
+# full column lists (shared by the files backend and sync.py)
+TRAINING_FIELDS = (
+    ["run_id", "model", "dataset", "search_strategy", "seed", "environment",
+     "hyperparams", "ablation", "status", "error_message"]
+    + sorted(TRAINING_METRIC_COLUMNS)
+    + ["created_at", "updated_at"]
+)
+INFERENCE_FIELDS = (
+    ["inference_id", "training_run_id", "environment", "status",
+     "error_message"]
+    + sorted(INFERENCE_METRIC_COLUMNS)
+    + ["created_at", "updated_at"]
+)
+JSON_FIELDS = {"hyperparams", "ablation", "raw_latencies_ms"}
+
+
+def _files() -> bool:
+    return config.DB_BACKEND == "files"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  POSTGRES BACKEND
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _real_dict_cursor():
+    from psycopg2.extras import RealDictCursor
+    return RealDictCursor
+
+
 # ── connection ─────────────────────────────────────────────────────────────────
 @contextmanager
 def get_conn():
-    """Yield a psycopg2 connection, commit on success, rollback on error."""
+    """Yield a psycopg2 connection, commit on success, rollback on error.
+    Postgres backend only (also used directly by sync.py and tests)."""
+    import psycopg2
     conn = psycopg2.connect(config.DATABASE_URL)
     try:
         yield conn
@@ -109,6 +147,8 @@ CREATE TABLE IF NOT EXISTS training (
     roc_auc             DOUBLE PRECISION,
     convergence_epoch   INTEGER,
     train_val_gap       DOUBLE PRECISION,
+    val_accuracy        DOUBLE PRECISION,
+    val_macro_f1        DOUBLE PRECISION,
 
     -- resource metrics (the winning training run itself)
     wall_time_s         DOUBLE PRECISION,
@@ -180,7 +220,7 @@ CREATE TRIGGER inference_updated_at
 """
 
 
-def create_schema():
+def _pg_create_schema():
     """Create both tables and triggers if they don't exist."""
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -224,7 +264,7 @@ def _update_status(table: str, id_column: str, row_id: str,
 
 
 # ── training table ─────────────────────────────────────────────────────────────
-def create_training_run(
+def _pg_create_training_run(
     model: str,
     dataset: str,
     search_strategy: str,
@@ -260,15 +300,15 @@ def create_training_run(
     return run_id
 
 
-def update_training_status(run_id: str, status: str, error_message: str = None):
+def _pg_update_training_status(run_id: str, status: str, error_message: str = None):
     _update_status("training", "run_id", run_id, status, error_message)
 
 
-def store_training_metrics(run_id: str, metrics: dict):
+def _pg_store_training_metrics(run_id: str, metrics: dict):
     _store_metrics("training", "run_id", run_id, metrics, TRAINING_METRIC_COLUMNS)
 
 
-def set_training_hyperparams(run_id: str, hyperparams: dict):
+def _pg_set_training_hyperparams(run_id: str, hyperparams: dict):
     """Set the winning hyperparams after a search concludes."""
     sql = "UPDATE training SET hyperparams = %s WHERE run_id = %s"
     with get_conn() as conn:
@@ -276,16 +316,16 @@ def set_training_hyperparams(run_id: str, hyperparams: dict):
             cur.execute(sql, (json.dumps(hyperparams), run_id))
 
 
-def get_training_run(run_id: str) -> dict:
+def _pg_get_training_run(run_id: str) -> dict:
     sql = "SELECT * FROM training WHERE run_id = %s"
     with get_conn() as conn:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with conn.cursor(cursor_factory=_real_dict_cursor()) as cur:
             cur.execute(sql, (run_id,))
             row = cur.fetchone()
     return dict(row) if row else None
 
 
-def query_training_runs(
+def _pg_query_training_runs(
     model: str = None,
     dataset: str = None,
     search_strategy: str = None,
@@ -317,14 +357,14 @@ def query_training_runs(
     sql   = f"SELECT * FROM training {where} ORDER BY created_at DESC"
 
     with get_conn() as conn:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with conn.cursor(cursor_factory=_real_dict_cursor()) as cur:
             cur.execute(sql, values)
             rows = cur.fetchall()
     return [dict(r) for r in rows]
 
 
 # ── inference table ────────────────────────────────────────────────────────────
-def create_inference_run(training_run_id: str, environment: str = None) -> str:
+def _pg_create_inference_run(training_run_id: str, environment: str = None) -> str:
     """
     Insert a new inference row linked to a training run. Returns inference_id.
     environment defaults to config.ENV_LABEL (may differ from the training env).
@@ -344,25 +384,25 @@ def create_inference_run(training_run_id: str, environment: str = None) -> str:
     return inference_id
 
 
-def update_inference_status(inference_id: str, status: str, error_message: str = None):
+def _pg_update_inference_status(inference_id: str, status: str, error_message: str = None):
     _update_status("inference", "inference_id", inference_id, status, error_message)
 
 
-def store_inference_metrics(inference_id: str, metrics: dict):
+def _pg_store_inference_metrics(inference_id: str, metrics: dict):
     _store_metrics("inference", "inference_id", inference_id,
                    metrics, INFERENCE_METRIC_COLUMNS)
 
 
-def get_inference_run(inference_id: str) -> dict:
+def _pg_get_inference_run(inference_id: str) -> dict:
     sql = "SELECT * FROM inference WHERE inference_id = %s"
     with get_conn() as conn:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with conn.cursor(cursor_factory=_real_dict_cursor()) as cur:
             cur.execute(sql, (inference_id,))
             row = cur.fetchone()
     return dict(row) if row else None
 
 
-def query_inference_runs(
+def _pg_query_inference_runs(
     training_run_id: str = None,
     status: str = None,
     environment: str = None,
@@ -382,16 +422,246 @@ def query_inference_runs(
     sql   = f"SELECT * FROM inference {where} ORDER BY created_at DESC"
 
     with get_conn() as conn:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with conn.cursor(cursor_factory=_real_dict_cursor()) as cur:
             cur.execute(sql, values)
             rows = cur.fetchall()
     return [dict(r) for r in rows]
 
 
-# ── optuna integration ─────────────────────────────────────────────────────────
-def get_optuna_storage() -> str:
-    """
-    Return the RDBStorage connection string for Optuna (Bayesian search).
-    Optuna manages its own separate tables in the same database.
-    """
-    return config.DATABASE_URL
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  FILES BACKEND
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_default(o):
+    """Encode numpy scalars / other odd types that json can't handle."""
+    if hasattr(o, "item"):
+        return o.item()
+    return str(o)
+
+
+def _dir(kind: str) -> Path:
+    d = Path(config.RESULTS_DIR) / kind
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _path(kind: str, rid: str) -> Path:
+    return _dir(kind) / f"{rid}.json"
+
+
+def _read(kind: str, rid: str) -> dict | None:
+    p = _path(kind, str(rid))
+    if not p.exists():
+        return None
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write(kind: str, rid: str, record: dict):
+    """Atomic write: temp file in the same dir, then rename over the target."""
+    p   = _path(kind, rid)
+    tmp = p.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2, default=_json_default)
+    os.replace(tmp, p)
+
+
+def _as_row(record: dict) -> dict:
+    """Return a copy shaped like a Postgres row (timestamps as datetimes)."""
+    row = dict(record)
+    for k in ("created_at", "updated_at"):
+        if isinstance(row.get(k), str):
+            row[k] = datetime.fromisoformat(row[k])
+    return row
+
+
+def _fs_update(kind: str, rid: str, changes: dict):
+    record = _read(kind, rid)
+    if record is None:
+        raise ValueError(f"No {kind} record {rid}")
+    record.update(changes)
+    record["updated_at"] = _now_iso()
+    _write(kind, rid, record)
+
+
+def _fs_query(kind: str, filters: dict) -> list[dict]:
+    rows = []
+    for p in _dir(kind).glob("*.json"):
+        with open(p, encoding="utf-8") as f:
+            rec = json.load(f)
+        if all(rec.get(k) == v for k, v in filters.items()):
+            rows.append(rec)
+    rows.sort(key=lambda r: r["created_at"], reverse=True)
+    return [_as_row(r) for r in rows]
+
+
+def _fs_create_training_run(model, dataset, search_strategy, seed,
+                            hyperparams=None, ablation=None,
+                            environment=None) -> str:
+    run_id = str(uuid.uuid4())
+    now    = _now_iso()
+    record = {f: None for f in TRAINING_FIELDS}
+    record.update(
+        run_id=run_id, model=model, dataset=dataset,
+        search_strategy=search_strategy, seed=seed,
+        environment=environment or config.ENV_LABEL,
+        hyperparams=hyperparams or None, ablation=ablation or None,
+        status="pending", created_at=now, updated_at=now,
+    )
+    _write("training", run_id, record)
+    return run_id
+
+
+def _fs_query_training_runs(model=None, dataset=None, search_strategy=None,
+                            seed=None, status=None, environment=None,
+                            ablation_only=False) -> list[dict]:
+    filters = {}
+    if model:           filters["model"] = model
+    if dataset:         filters["dataset"] = dataset
+    if search_strategy: filters["search_strategy"] = search_strategy
+    if seed is not None: filters["seed"] = seed
+    if status:          filters["status"] = status
+    if environment:     filters["environment"] = environment
+    rows = _fs_query("training", filters)
+    if ablation_only:
+        rows = [r for r in rows if r["ablation"] is not None]
+    return rows
+
+
+def _fs_create_inference_run(training_run_id, environment=None) -> str:
+    if _read("training", training_run_id) is None:
+        # mirrors the Postgres foreign-key constraint
+        raise ValueError(f"No training run {training_run_id} "
+                         f"(inference must reference an existing run)")
+    inference_id = str(uuid.uuid4())
+    now    = _now_iso()
+    record = {f: None for f in INFERENCE_FIELDS}
+    record.update(
+        inference_id=inference_id, training_run_id=str(training_run_id),
+        environment=environment or config.ENV_LABEL,
+        status="pending", created_at=now, updated_at=now,
+    )
+    _write("inference", inference_id, record)
+    return inference_id
+
+
+def _fs_query_inference_runs(training_run_id=None, status=None,
+                             environment=None) -> list[dict]:
+    filters = {}
+    if training_run_id: filters["training_run_id"] = str(training_run_id)
+    if status:          filters["status"] = status
+    if environment:     filters["environment"] = environment
+    return _fs_query("inference", filters)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  PUBLIC API — dispatches to the active backend
+# ══════════════════════════════════════════════════════════════════════════════
+
+def create_schema():
+    """Postgres: create tables. Files: create the result folders."""
+    if _files():
+        _dir("training"); _dir("inference")
+        print(f"Results folder ready: {config.RESULTS_DIR}")
+    else:
+        _pg_create_schema()
+
+
+# ── training ───────────────────────────────────────────────────────────────────
+def create_training_run(model: str, dataset: str, search_strategy: str,
+                        seed: int, hyperparams: dict = None,
+                        ablation: dict = None, environment: str = None) -> str:
+    """New training record with status='pending'. Returns run_id.
+    environment defaults to config.ENV_LABEL."""
+    if _files():
+        return _fs_create_training_run(model, dataset, search_strategy, seed,
+                                       hyperparams, ablation, environment)
+    return _pg_create_training_run(model, dataset, search_strategy, seed,
+                                   hyperparams, ablation, environment)
+
+
+def update_training_status(run_id: str, status: str, error_message: str = None):
+    if _files():
+        return _fs_update("training", run_id,
+                          {"status": status, "error_message": error_message})
+    return _pg_update_training_status(run_id, status, error_message)
+
+
+def store_training_metrics(run_id: str, metrics: dict):
+    if _files():
+        filtered = {k: v for k, v in metrics.items()
+                    if k in TRAINING_METRIC_COLUMNS}
+        if filtered:
+            _fs_update("training", run_id, filtered)
+        return
+    return _pg_store_training_metrics(run_id, metrics)
+
+
+def set_training_hyperparams(run_id: str, hyperparams: dict):
+    """Set the winning hyperparams after a search concludes."""
+    if _files():
+        return _fs_update("training", run_id, {"hyperparams": hyperparams})
+    return _pg_set_training_hyperparams(run_id, hyperparams)
+
+
+def get_training_run(run_id: str) -> dict:
+    if _files():
+        rec = _read("training", run_id)
+        return _as_row(rec) if rec else None
+    return _pg_get_training_run(run_id)
+
+
+def query_training_runs(model: str = None, dataset: str = None,
+                        search_strategy: str = None, seed: int = None,
+                        status: str = None, environment: str = None,
+                        ablation_only: bool = False) -> list[dict]:
+    """Flexible query, newest first. All filters optional."""
+    fn = _fs_query_training_runs if _files() else _pg_query_training_runs
+    return fn(model=model, dataset=dataset, search_strategy=search_strategy,
+              seed=seed, status=status, environment=environment,
+              ablation_only=ablation_only)
+
+
+# ── inference ──────────────────────────────────────────────────────────────────
+def create_inference_run(training_run_id: str, environment: str = None) -> str:
+    """New inference record linked to a training run. Returns inference_id."""
+    if _files():
+        return _fs_create_inference_run(training_run_id, environment)
+    return _pg_create_inference_run(training_run_id, environment)
+
+
+def update_inference_status(inference_id: str, status: str,
+                            error_message: str = None):
+    if _files():
+        return _fs_update("inference", inference_id,
+                          {"status": status, "error_message": error_message})
+    return _pg_update_inference_status(inference_id, status, error_message)
+
+
+def store_inference_metrics(inference_id: str, metrics: dict):
+    if _files():
+        filtered = {k: v for k, v in metrics.items()
+                    if k in INFERENCE_METRIC_COLUMNS}
+        if filtered:
+            _fs_update("inference", inference_id, filtered)
+        return
+    return _pg_store_inference_metrics(inference_id, metrics)
+
+
+def get_inference_run(inference_id: str) -> dict:
+    if _files():
+        rec = _read("inference", inference_id)
+        return _as_row(rec) if rec else None
+    return _pg_get_inference_run(inference_id)
+
+
+def query_inference_runs(training_run_id: str = None, status: str = None,
+                         environment: str = None) -> list[dict]:
+    fn = _fs_query_inference_runs if _files() else _pg_query_inference_runs
+    return fn(training_run_id=training_run_id, status=status,
+              environment=environment)

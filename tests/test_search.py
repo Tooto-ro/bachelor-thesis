@@ -29,7 +29,9 @@ TINY_SPACE = {
 
 @pytest.fixture(autouse=True)
 def tiny_config(monkeypatch):
-    """Shrink the search space and trial counts for fast tests."""
+    """Shrink the search space and trial counts for fast tests.
+    Defaults to the Postgres backend; the files-backend tests override."""
+    monkeypatch.setattr(config, "DB_BACKEND", "postgres")
     monkeypatch.setattr(config, "GNN_SEARCH_SPACE", TINY_SPACE)
     monkeypatch.setattr(config, "RANDOM_SEARCH_TRIALS", 3)
     monkeypatch.setattr(config, "BAYESIAN_SEARCH_TRIALS", 3)
@@ -136,15 +138,93 @@ def test_unknown_strategy_raises():
 
 
 def test_unknown_model_marks_run_failed(cleanup):
-    """A model missing from the registry fails every trial, so the search
-    concludes with 'all trials failed' and the DB row is marked failed."""
-    with pytest.raises(RuntimeError, match="trials failed"):
-        run_search("graphsage", "dblp", "grid", seed=42)
+    """A model with no family raises at search level; row marked failed."""
+    with pytest.raises(ValueError, match="Unknown model family"):
+        run_search("notamodel", "dblp", "grid", seed=42)
 
-    # the failed row exists with an error message
-    rows = db.query_training_runs(model="graphsage", dataset="dblp",
+    rows = db.query_training_runs(model="notamodel", dataset="dblp",
                                   status="failed")
     assert len(rows) >= 1
     failed = rows[0]
     cleanup.append(str(failed["run_id"]))
     assert failed["error_message"] is not None
+
+
+def test_reuse_borrows_best_clean_config(cleanup):
+    """reuse must copy the best-val clean winner's hyperparams, run one
+    training, and store the ablation spec."""
+    clean = run_search("gcn", "dblp", "grid", seed=42)
+    cleanup.append(clean)
+
+    reused = run_search("gcn", "dblp", "reuse", seed=42,
+                        ablation="sparsify:0.5")
+    cleanup.append(reused)
+
+    reused_row = db.get_training_run(reused)
+    assert reused_row["status"] == "completed"
+    # reuse borrows from the BEST clean run in the DB (which may be an
+    # older real run, not necessarily the one created above)
+    clean_rows = [r for r in db.query_training_runs(
+                      model="gcn", dataset="dblp", status="completed")
+                  if r["ablation"] is None
+                  and r.get("val_macro_f1") is not None]
+    best = max(clean_rows, key=lambda r: r["val_macro_f1"])
+    assert reused_row["hyperparams"] == best["hyperparams"]
+    assert reused_row["search_n_trials"] == 1
+    assert reused_row["ablation"] == {"type": "sparsify", "arg": "0.5"}
+
+
+
+# ── files backend (the cluster path) ───────────────────────────────────────────
+
+@pytest.fixture
+def files_backend(monkeypatch, tmp_path):
+    """Run searches exactly as on the cluster: results, logs and checkpoints
+    as files under a temporary DATA_ROOT, no Postgres/MinIO involved."""
+    monkeypatch.setattr(config, "DB_BACKEND", "files")
+    monkeypatch.setattr(config, "LOG_BACKEND", "local")
+    monkeypatch.setattr(config, "RESULTS_DIR", str(tmp_path / "results"))
+    monkeypatch.setattr(config, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(config, "CHECKPOINT_DIR", str(tmp_path / "checkpoints"))
+    return tmp_path
+
+
+def test_files_backend_grid_writes_result_file(files_backend):
+    run_id = run_search("gcn", "dblp", "grid", seed=42)
+
+    result = files_backend / "results" / "training" / f"{run_id}.json"
+    assert result.exists()
+    row = db.get_training_run(run_id)
+    assert row["status"] == "completed"
+    assert row["search_n_trials"] == 4
+    assert (files_backend / "checkpoints" / f"{run_id}.pt").exists()
+    # log events written as files in the per-run folder
+    log_dir = files_backend / "logs" / "gcn" / "dblp" / run_id
+    assert any(p.name.endswith("search_completed.json")
+               for p in log_dir.glob("*.json"))
+
+
+def test_files_backend_bayesian_in_memory(files_backend):
+    """Bayesian search must work with no database at all (in-memory Optuna)."""
+    run_id = run_search("gcn", "dblp", "bayesian", seed=42)
+    assert db.get_training_run(run_id)["status"] == "completed"
+
+
+def test_files_backend_reuse_reads_result_files(files_backend):
+    """reuse must find the clean winner through the files backend."""
+    clean  = run_search("gcn", "dblp", "grid", seed=42)
+    reused = run_search("gcn", "dblp", "reuse", seed=42,
+                        ablation="sparsify:0.5")
+    assert (db.get_training_run(reused)["hyperparams"]
+            == db.get_training_run(clean)["hyperparams"])
+
+
+def test_reuse_without_clean_run_fails(files_backend):
+    """reuse with no clean run for the cell must fail the row. Runs on an
+    empty results folder so no earlier clean run can exist."""
+    with pytest.raises(ValueError, match="reuse needs"):
+        run_search("graphsage", "acm", "reuse", seed=42)
+    rows = db.query_training_runs(model="graphsage", dataset="acm",
+                                  search_strategy="reuse", status="failed")
+    assert len(rows) == 1
+    assert rows[0]["error_message"] is not None

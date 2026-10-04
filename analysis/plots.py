@@ -43,7 +43,6 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-import boto3
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -64,8 +63,15 @@ plt.rcParams.update({
     "savefig.bbox":       "tight",
 })
 
-STRATEGY_COLOR  = {"grid": "#4C72B0", "random": "#DD8452", "bayesian": "#55A868"}
-STRATEGY_MARKER = {"grid": "o", "random": "s", "bayesian": "^"}
+STRATEGY_COLOR  = {"grid": "#4C72B0", "random": "#DD8452",
+                   "bayesian": "#55A868", "reuse": "#8C8C8C"}
+STRATEGY_MARKER = {"grid": "o", "random": "s", "bayesian": "^", "reuse": "D"}
+DATASET_COLOR   = {"dblp": "#4C72B0", "acm": "#DD8452",
+                   "imdb": "#55A868"}
+
+def _model_colors(models):
+    cmap = plt.cm.tab10
+    return {m: cmap(i % 10) for i, m in enumerate(sorted(models))}
 
 
 def _dir(dataset: str) -> Path:
@@ -83,6 +89,7 @@ def _save(fig, dataset: str, name: str):
 
 # ── MinIO log access ───────────────────────────────────────────────────────────
 def _s3():
+    import boto3                               # only for LOG_BACKEND=s3
     return boto3.client(
         "s3",
         endpoint_url          = config.S3_ENDPOINT_URL,
@@ -94,7 +101,19 @@ def _s3():
 
 def fetch_run_events(model: str, dataset: str, run_id: str,
                      event_type: str = None) -> list[dict]:
-    """Fetch all log events of a run from MinIO, sorted by seq."""
+    """Fetch all log events of a run, sorted by seq. Reads the local log
+    folder (LOG_BACKEND=local) or S3/MinIO (LOG_BACKEND=s3)."""
+    if config.LOG_BACKEND != "s3":
+        run_dir = Path(config.LOG_DIR) / model / dataset / run_id
+        events  = []
+        for p in run_dir.glob("*.json"):
+            with open(p, encoding="utf-8") as f:
+                ev = json.load(f)
+            if event_type is None or ev.get("event_type") == event_type:
+                events.append(ev)
+        events.sort(key=lambda e: e.get("seq", 0))
+        return events
+
     s3     = _s3()
     prefix = f"logs/{model}/{dataset}/{run_id}/"
     events = []
@@ -117,8 +136,11 @@ def fetch_run_events(model: str, dataset: str, run_id: str,
     return events
 
 
-def _completed_runs():
-    return db.query_training_runs(status="completed")
+def _completed_runs(clean_only=True):
+    rows = db.query_training_runs(status="completed")
+    if clean_only:
+        rows = [r for r in rows if r["ablation"] is None]
+    return rows
 
 
 # ── metagraph ──────────────────────────────────────────────────────────────────
@@ -290,7 +312,8 @@ def plot_curves():
                                   str(r["run_id"]), "training.history")
         if events and events[-1].get("history"):
             by_dataset[r["dataset"]].append(
-                (r["search_strategy"], r["seed"], events[-1]["history"]))
+                (r["model"], r["search_strategy"], r["seed"],
+                 events[-1]["history"]))
     if not by_dataset:
         print("curves: no training.history events found (only runs made "
               "after the winner-history change have them) — skipped")
@@ -299,12 +322,13 @@ def plot_curves():
     for dataset, entries in by_dataset.items():
         # ── val-loss curves ────────────────────────────────────────────────────
         fig, ax = plt.subplots(figsize=(7, 5))
-        for strategy, seed, hist in sorted(entries):
+        for model, strategy, seed, hist in sorted(
+                entries, key=lambda e: (e[0], e[1], e[2])):
             epochs = [h["epoch"] for h in hist]
             vloss  = [h["val_loss"] for h in hist]
             ax.plot(epochs, vloss, color=STRATEGY_COLOR[strategy],
                     alpha=0.75, linewidth=1.6,
-                    label=f"{strategy} s{seed}")
+                    label=f"{model} {strategy} s{seed}")
         ax.set_xlabel("Epoch")
         ax.set_ylabel("Validation loss")
         ax.set_title(f"{dataset.upper()} — winner training curves")
@@ -313,12 +337,13 @@ def plot_curves():
 
         # ── LR staircases ──────────────────────────────────────────────────────
         fig, ax = plt.subplots(figsize=(7, 5))
-        for strategy, seed, hist in sorted(entries):
+        for model, strategy, seed, hist in sorted(
+                entries, key=lambda e: (e[0], e[1], e[2])):
             epochs = [h["epoch"] for h in hist]
             lrs    = [h["lr"] for h in hist]
             ax.step(epochs, lrs, where="post",
                     color=STRATEGY_COLOR[strategy], alpha=0.75,
-                    linewidth=1.6, label=f"{strategy} s{seed}")
+                    linewidth=1.6, label=f"{model} {strategy} s{seed}")
         ax.set_yscale("log")
         ax.set_xlabel("Epoch")
         ax.set_ylabel("Learning rate (log)")
@@ -339,7 +364,7 @@ def plot_latency():
     groups = defaultdict(list)
     for inf in infs:
         tr = db.get_training_run(str(inf["training_run_id"]))
-        if tr and inf["raw_latencies_ms"]:
+        if tr and inf["raw_latencies_ms"] and tr["ablation"] is None:
             label = f"{tr['search_strategy'][:4]}-s{tr['seed']}"
             groups[tr["dataset"]].append((label, inf["raw_latencies_ms"]))
 
@@ -363,6 +388,154 @@ def plot_latency():
         _save(fig, dataset, "latency.png")
 
 
+# ── ablation displacement (Pareto arrows clean -> ablated) ────────────────────
+def plot_ablation():
+    """Arrows in (energy, accuracy) space from the clean baseline to each
+    Tier-1 ablation (seed-averaged)."""
+    rows = db.query_training_runs(status="completed")
+    abl  = [r for r in rows
+            if r["ablation"] is not None and r["search_strategy"] == "reuse"]
+    if not abl:
+        print("ablation: no Tier-1 (reuse) runs — skipped")
+        return
+
+    by_cell = defaultdict(list)
+    for r in abl:
+        by_cell[(r["dataset"], r["model"])].append(r)
+
+    for (dataset, model), rs in by_cell.items():
+        hp = rs[0]["hyperparams"]
+        base = [r for r in rows if r["ablation"] is None
+                and r["dataset"] == dataset and r["model"] == model
+                and r["hyperparams"] == hp] or                [r for r in rows if r["ablation"] is None
+                and r["dataset"] == dataset and r["model"] == model]
+        if not base:
+            continue
+        bx = np.mean([r["energy_wh"] for r in base])
+        by = np.mean([r["accuracy"] for r in base])
+
+        specs = defaultdict(list)
+        for r in rs:
+            specs[f"{r['ablation']['type']}:{r['ablation']['arg']}"].append(r)
+
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ax.scatter([bx], [by], s=160, color="black", zorder=5,
+                   label="clean baseline")
+        cmap = plt.cm.tab10
+        for i, (spec, srs) in enumerate(sorted(specs.items())):
+            xs = [r["energy_wh"] for r in srs]
+            ys = [r["accuracy"] for r in srs]
+            x, y = np.mean(xs), np.mean(ys)
+            ax.annotate("", xy=(x, y), xytext=(bx, by),
+                        arrowprops=dict(arrowstyle="->", lw=1.6,
+                                        color=cmap(i % 10), alpha=0.85))
+            ax.errorbar([x], [y],
+                        xerr=[np.std(xs)] if len(xs) > 1 else None,
+                        yerr=[np.std(ys)] if len(ys) > 1 else None,
+                        fmt="o", ms=8, color=cmap(i % 10), label=spec,
+                        capsize=3, zorder=5)
+        ax.set_xlabel("Training energy (Wh)")
+        ax.set_ylabel("Test accuracy")
+        ax.set_title(f"{dataset.upper()} / {model.upper()} — "
+                     f"ablation displacement (Tier 1)")
+        ax.legend(fontsize=8, loc="best")
+        _save(fig, dataset, f"ablation_{model}.png")
+
+
+# ── cross-cutting: model x dataset heatmaps ────────────────────────────────────
+def plot_matrix():
+    """Model x dataset heatmaps: mean accuracy and mean training energy
+    (clean runs, mean over seeds+strategies). Saved to plots/overview/."""
+    rows = _completed_runs()
+    if not rows:
+        print("matrix: no data — skipped"); return
+    models   = sorted({r["model"] for r in rows})
+    datasets = sorted({r["dataset"] for r in rows})
+
+    for metric, label, fname, fmt in [
+        ("accuracy",  "mean test accuracy",       "matrix_accuracy.png", "{:.3f}"),
+        ("energy_wh", "mean training energy (Wh)", "matrix_energy.png",  "{:.3f}"),
+    ]:
+        grid = np.full((len(models), len(datasets)), np.nan)
+        for i, m in enumerate(models):
+            for j, d in enumerate(datasets):
+                vals = [r[metric] for r in rows
+                        if r["model"] == m and r["dataset"] == d
+                        and r[metric] is not None]
+                if vals:
+                    grid[i, j] = np.mean(vals)
+        fig, ax = plt.subplots(
+            figsize=(1.6 + 1.5 * len(datasets), 1.2 + 0.7 * len(models)))
+        im = ax.imshow(grid, cmap="viridis", aspect="auto")
+        ax.set_xticks(range(len(datasets)), datasets)
+        ax.set_yticks(range(len(models)), models)
+        for i in range(len(models)):
+            for j in range(len(datasets)):
+                if not np.isnan(grid[i, j]):
+                    ax.text(j, i, fmt.format(grid[i, j]), ha="center",
+                            va="center", fontsize=9,
+                            color="white" if grid[i, j] < np.nanmean(grid)
+                            else "black")
+        fig.colorbar(im, ax=ax, label=label)
+        ax.set_title(f"Model x dataset — {label}")
+        ax.grid(False)
+        _save(fig, "overview", fname)
+
+
+# ── cross-cutting: multi-model pareto per dataset ──────────────────────────────
+def plot_pareto_models():
+    """All models on one accuracy-vs-energy scatter per dataset:
+    color = model, marker = strategy."""
+    rows = _completed_runs()
+    by_ds = defaultdict(list)
+    for r in rows:
+        if r["accuracy"] is not None and r["energy_wh"] is not None:
+            by_ds[r["dataset"]].append(r)
+    for dataset, rs in by_ds.items():
+        mc = _model_colors({r["model"] for r in rs})
+        fig, ax = plt.subplots(figsize=(7.5, 5.5))
+        for r in rs:
+            ax.scatter(r["energy_wh"], r["accuracy"],
+                       color=mc[r["model"]],
+                       marker=STRATEGY_MARKER.get(r["search_strategy"], "o"),
+                       s=90, alpha=0.85, edgecolors="black", linewidths=0.6)
+        from matplotlib.lines import Line2D
+        handles = [Line2D([], [], marker="o", ls="", color=col, label=m)
+                   for m, col in mc.items()]
+        handles += [Line2D([], [], marker=mk, ls="", color="gray", label=s)
+                    for s, mk in STRATEGY_MARKER.items()
+                    if any(r["search_strategy"] == s for r in rs)]
+        ax.legend(handles=handles, fontsize=8)
+        ax.set_xlabel("Training energy of winning model (Wh)")
+        ax.set_ylabel("Test accuracy")
+        ax.set_title(f"{dataset.upper()} — all models, accuracy vs energy")
+        _save(fig, dataset, "pareto_models.png")
+
+
+# ── cross-cutting: vram per model ──────────────────────────────────────────────
+def plot_vram():
+    """Peak VRAM per model, dot per dataset (mean over runs)."""
+    rows = [r for r in _completed_runs() if r["peak_vram_mb"] is not None]
+    if not rows:
+        print("vram: no data — skipped"); return
+    models = sorted({r["model"] for r in rows})
+    fig, ax = plt.subplots(figsize=(2 + 1.2 * len(models), 5))
+    for j, d in enumerate(sorted({r["dataset"] for r in rows})):
+        xs, ys = [], []
+        for i, m in enumerate(models):
+            vals = [r["peak_vram_mb"] for r in rows
+                    if r["model"] == m and r["dataset"] == d]
+            if vals:
+                xs.append(i); ys.append(np.mean(vals))
+        ax.plot(xs, ys, "o--", color=DATASET_COLOR.get(d, "gray"),
+                label=d, ms=9, alpha=0.85)
+    ax.set_xticks(range(len(models)), models)
+    ax.set_ylabel("Peak VRAM (MB)")
+    ax.set_title("Peak training VRAM per model")
+    ax.legend(fontsize=8)
+    _save(fig, "overview", "vram.png")
+
+
 # ── main ───────────────────────────────────────────────────────────────────────
 FIGURES = {
     "metagraph":  plot_metagraph,
@@ -371,6 +544,10 @@ FIGURES = {
     "heatmap":    plot_heatmap,
     "curves":     plot_curves,
     "latency":    plot_latency,
+    "ablation":   plot_ablation,
+    "matrix":     plot_matrix,
+    "pareto_models": plot_pareto_models,
+    "vram":       plot_vram,
 }
 
 if __name__ == "__main__":

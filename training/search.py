@@ -6,8 +6,8 @@ Hyperparameter search — executes one cell of the experiment matrix:
 Strategies:
     grid     — every combination of the search space
     random   — RANDOM_SEARCH_TRIALS random combinations (seeded)
-    bayesian — BAYESIAN_SEARCH_TRIALS Optuna TPE suggestions (RDBStorage
-               on the same Postgres, enabling parallel workers later)
+    bayesian — BAYESIAN_SEARCH_TRIALS Optuna TPE suggestions (in-memory
+               study: one search per job, no shared storage needed)
 
 Each trial is a FULL training via train_model(). The trial with the best
 validation macro-F1 wins: its checkpoint and metrics become the final
@@ -56,6 +56,7 @@ from training.kge_trainer import (train_kge_model, build_kge_model,
                                   KGE_MODEL_REGISTRY)
 from datasets.kge import to_kge_input
 from datasets.hetero import to_hetero_input
+from experiments.ablations import parse_spec, apply_ablation
 
 MODEL_REGISTRY = {
     "gcn":       GCN,
@@ -69,8 +70,11 @@ MODEL_REGISTRY = {
 
 
 # ── data preparation per model family ──────────────────────────────────────────
-def _prepare_data(model_name: str, dataset_name: str, seed: int = 42) -> dict:
+def _prepare_data(model_name: str, dataset_name: str, seed: int = 42,
+                  ablation_spec: dict = None) -> dict:
     result = load(dataset_name)
+    if ablation_spec:
+        apply_ablation(result, ablation_spec, seed=seed)
     if model_name in config.HOMOGENEOUS_MODELS:
         return to_homogeneous_input(result)
     if model_name in config.RELATIONAL_MODELS:
@@ -126,16 +130,34 @@ def _random_configs(space: dict, n: int, seed: int) -> list[dict]:
     return [{k: rng.choice(v) for k, v in space.items()} for _ in range(n)]
 
 
+def _best_clean_config(model_name: str, dataset_name: str) -> dict:
+    """Winning hyperparams of the best clean (non-ablated) completed run
+    for this (model, dataset), selected by validation macro-F1."""
+    rows = [r for r in db.query_training_runs(
+                model=model_name, dataset=dataset_name, status="completed")
+            if r["ablation"] is None and r["hyperparams"]
+            and r.get("val_macro_f1") is not None]
+    if not rows:
+        raise ValueError(
+            f"reuse needs a completed clean run with val_macro_f1 for "
+            f"({model_name}, {dataset_name}) — run a search first")
+    best = max(rows, key=lambda r: r["val_macro_f1"])
+    return best["hyperparams"]
+
+
 # ── the search ─────────────────────────────────────────────────────────────────
 def run_search(model_name: str, dataset_name: str,
-               strategy: str, seed: int) -> str:
+               strategy: str, seed: int, ablation: str = None) -> str:
     """
-    Run one full hyperparameter search. Returns the run_id of the
-    winning training row (status=completed) in the DB.
+    Run one full hyperparameter search (or, for strategy='reuse', a single
+    training with the best-val clean winner's config). `ablation` is an
+    optional spec string like 'sparsify:0.25' applied to the graph after
+    loading. Returns the run_id of the winning training row.
     """
-    if strategy not in config.SEARCH_STRATEGIES:
+    if strategy not in config.ALL_STRATEGIES:
         raise ValueError(f"Unknown strategy '{strategy}', "
-                         f"choose from {config.SEARCH_STRATEGIES}")
+                         f"choose from {config.ALL_STRATEGIES}")
+    ablation_spec = parse_spec(ablation) if ablation else None
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -143,6 +165,7 @@ def run_search(model_name: str, dataset_name: str,
     run_id = db.create_training_run(
         model=model_name, dataset=dataset_name,
         search_strategy=strategy, seed=seed,
+        ablation=ablation_spec,
     )
     logger = Logger(run_id=run_id, model=model_name, dataset=dataset_name)
     db.update_training_status(run_id, "running")
@@ -151,7 +174,8 @@ def run_search(model_name: str, dataset_name: str,
 
     try:
         torch.manual_seed(seed)
-        data = _prepare_data(model_name, dataset_name, seed=seed)
+        data = _prepare_data(model_name, dataset_name, seed=seed,
+                             ablation_spec=ablation_spec)
         if model_name in config.KGE_MODELS:
             base_space = config.KGE_SEARCH_SPACE
         else:
@@ -218,7 +242,13 @@ def run_search(model_name: str, dataset_name: str,
             return score
 
         # ── dispatch by strategy ───────────────────────────────────────────────
-        if strategy == "grid":
+        if strategy == "reuse":
+            hp = _best_clean_config(model_name, dataset_name)
+            logger.log("search.trial", {"trial": 0, "config": hp,
+                                        "status": "reused_config"})
+            run_trial(0, hp)
+
+        elif strategy == "grid":
             for i, hp in enumerate(_grid_configs(space)):
                 run_trial(i, hp)
 
@@ -233,10 +263,8 @@ def run_search(model_name: str, dataset_name: str,
 
             study = optuna.create_study(
                 study_name = f"{model_name}-{dataset_name}-{seed}-{run_id[:8]}",
-                storage    = db.get_optuna_storage(),
                 direction  = "maximize",
                 sampler    = optuna.samplers.TPESampler(seed=seed),
-                load_if_exists = True,
             )
 
             def objective(trial: "optuna.Trial") -> float:

@@ -8,3 +8,7 @@ data/
 /local
 /checkpoints
 /analysis/plots
+/analysis/report.txt
+tests/logs
+thesis.sif
+slurm_logs/

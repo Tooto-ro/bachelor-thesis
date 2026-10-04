@@ -20,11 +20,11 @@ import numpy as np
 sys.path.append(str(Path(__file__).parent.parent))
 import config
 
-# flag for testing ("dblp", "acm", "imdb", "ogb-mag")
+# flag for testing ("dblp", "acm", "imdb")
 ACTIVE_DATASET = "dblp"
 
 # paths
-RAW_DIR   = Path("data/raw")
+RAW_DIR   = Path(config.DATA_RAW_DIR)
 CACHE_DIR = Path(config.DATA_CACHE_DIR)
 
 RAW_DIR.mkdir(parents=True, exist_ok=True)
@@ -141,52 +141,12 @@ def load_imdb() -> dict:
     return {"name": "imdb", "data": data, "target": target, **splits}
 
 
-def load_ogbmag() -> dict:
-    print("Loading OGB-MAG...")
-    try:
-        from ogb.nodeproppred import PygNodePropPredDataset
-    except ImportError:
-        print("  ERROR: ogb not installed. Run: pip install ogb")
-        return None
-
-    dataset = PygNodePropPredDataset("ogbn-mag", root=str(RAW_DIR / "ogb-mag"))
-    raw     = dataset[0]
-
-    # OGB-MAG returns a flat Data object with dict attributes
-    # convert to HeteroData so the rest of the pipeline is consistent
-    from torch_geometric.data import HeteroData
-    data = HeteroData()
-
-    # node features and counts
-    for node_type, n_nodes in raw.num_nodes_dict.items():
-        data[node_type].num_nodes = n_nodes
-        if node_type in raw.x_dict:
-            data[node_type].x = raw.x_dict[node_type]
-
-    # labels on paper nodes
-    data["paper"].y = raw.y_dict["paper"].squeeze()
-
-    # edges
-    for edge_type, edge_index in raw.edge_index_dict.items():
-        data[edge_type].edge_index = edge_index
-
-    target = config.DATASET_TARGET_NODE["ogb-mag"]
-    labels = data[target].y
-    splits = make_splits(labels, "ogb-mag")
-    data[target].train_mask = splits["train_mask"]
-    data[target].val_mask   = splits["val_mask"]
-    data[target].test_mask  = splits["test_mask"]
-    print(f"  OGB-MAG loaded. Target: {target} | Classes: {config.DATASET_NUM_CLASSES['ogb-mag']}")
-    return {"name": "ogb-mag", "data": data, "target": target, **splits}
-
-
 # main entry
 
 LOADERS = {
     "dblp":    load_dblp,
     "acm":     load_acm,
     "imdb":    load_imdb,
-    "ogb-mag": load_ogbmag,
 }
 
 

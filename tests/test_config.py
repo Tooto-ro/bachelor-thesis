@@ -8,7 +8,7 @@ import config
 
 def test_datasets_defined():
     assert isinstance(config.DATASETS, list)
-    assert len(config.DATASETS) == 4
+    assert len(config.DATASETS) == 3
     assert "dblp" in config.DATASETS
 
 
@@ -57,6 +57,11 @@ def test_environments_structure():
         assert "carbon_intensity" in env, f"{name} missing carbon_intensity"
         assert env["pue"] >= 1.0, f"{name} pue must be >= 1.0"
         assert env["carbon_intensity"] > 0, f"{name} carbon_intensity must be positive"
+
+
+def test_environments_are_vsc5_and_local():
+    """Experiments run on VSC-5 only; local is kept for development."""
+    assert set(config.ENVIRONMENTS) == {"vsc5", "local"}
 
 
 def test_profiler_sample_interval_positive():

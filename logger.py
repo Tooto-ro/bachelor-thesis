@@ -1,11 +1,14 @@
 """
-logger.py — Structured event logger with S3 (MinIO) backend and local fallback.
+logger.py — Structured event logger, one JSON file per event.
 
-One Logger instance per run. Events are written to S3 asynchronously via a
-background thread so the training loop is never blocked.
+Backend selected by config.LOG_BACKEND (.env):
+    local — files under config.LOG_DIR (cluster default, no services needed):
+                {LOG_DIR}/{model}/{dataset}/{run_id}/{seq}_{ts}_{event}.json
+    s3    — same layout as S3/MinIO keys under logs/..., with a local
+            .jsonl fallback if the bucket is unreachable.
 
-S3 key structure:
-    logs/{model}/{dataset}/{run_id}/{timestamp}_{event_type}.json
+One Logger instance per run. Events are written by a background thread so
+the training loop is never blocked.
 
 Usage:
     logger = Logger(run_id="abc123", model="gcn", dataset="dblp")
@@ -23,8 +26,6 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
-import boto3
-from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -163,15 +164,20 @@ class Logger:
         self._seq              = 0          # monotonic counter for unique keys
         self._seq_lock         = threading.Lock()
 
-        # s3 client
-        self._s3 = boto3.client(
-            "s3",
-            endpoint_url         = config.S3_ENDPOINT_URL,
-            aws_access_key_id    = os.getenv("AWS_ACCESS_KEY_ID"),
-            aws_secret_access_key= os.getenv("AWS_SECRET_ACCESS_KEY"),
-            region_name          = config.AWS_REGION,
-        )
-        self._bucket = config.S3_BUCKET
+        self._backend = config.LOG_BACKEND
+        if self._backend == "s3":
+            import boto3                       # only needed for the s3 backend
+            self._s3 = boto3.client(
+                "s3",
+                endpoint_url         = config.S3_ENDPOINT_URL,
+                aws_access_key_id    = os.getenv("AWS_ACCESS_KEY_ID"),
+                aws_secret_access_key= os.getenv("AWS_SECRET_ACCESS_KEY"),
+                region_name          = config.AWS_REGION,
+            )
+            self._bucket = config.S3_BUCKET
+        else:
+            self._run_dir = (Path(config.LOG_DIR) / model / dataset / run_id)
+            self._run_dir.mkdir(parents=True, exist_ok=True)
 
         # start background writer thread
         self._thread = threading.Thread(target=self._writer, daemon=True)
@@ -202,7 +208,7 @@ class Logger:
         self._queue.put(event)
 
     def flush(self):
-        """Block until all queued events have been written to S3."""
+        """Block until all queued events have been written."""
         self._queue.join()
 
     def close(self):
@@ -219,17 +225,31 @@ class Logger:
             except queue.Empty:
                 continue
             try:
-                self._write_s3(event)
+                if self._backend == "s3":
+                    self._write_s3(event)
+                else:
+                    self._write_file(event)
             except Exception:
                 self._write_local(event)
             finally:
                 self._queue.task_done()
 
-    def _write_s3(self, event: dict):
+    @staticmethod
+    def _filename(event: dict) -> str:
         ts         = event["timestamp"].replace(":", "-").replace(".", "-")
         event_slug = event["event_type"].replace(".", "_")
         seq        = event.get("seq", 0)
-        key        = f"logs/{self.model}/{self.dataset}/{self.run_id}/{seq:06d}_{ts}_{event_slug}.json"
+        return f"{seq:06d}_{ts}_{event_slug}.json"
+
+    def _write_file(self, event: dict):
+        """Local backend: one JSON file per event (same layout as S3 keys)."""
+        path = self._run_dir / self._filename(event)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(event, f, indent=2, default=str)
+
+    def _write_s3(self, event: dict):
+        key = (f"logs/{self.model}/{self.dataset}/{self.run_id}/"
+               f"{self._filename(event)}")
         self._s3.put_object(
             Bucket      = self._bucket,
             Key         = key,
@@ -238,7 +258,7 @@ class Logger:
         )
 
     def _write_local(self, event: dict):
-        """Fallback: append to a local .jsonl file if S3 is unreachable."""
+        """Fallback: append to a .jsonl file if the primary write fails."""
         self._local_fallback.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._local_fallback, "a") as f:
-            f.write(json.dumps(event) + "\n")
+        with open(self._local_fallback, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, default=str) + "\n")
