@@ -44,6 +44,7 @@ from models.graphsage import GraphSAGE
 from models.gat import GAT
 from models.rgcn import RGCN
 from models.hgt import HGT
+from models.simplehgn import SimpleHGN
 from training.kge_trainer import (build_kge_model, KGEClassifier, MLP,
                                   KGE_MODEL_REGISTRY)
 from datasets.kge import to_kge_input
@@ -56,6 +57,7 @@ MODEL_REGISTRY = {
     "gat":       GAT,
     "rgcn":      RGCN,
     "hgt":       HGT,
+    "simplehgn": SimpleHGN,
     **KGE_MODEL_REGISTRY,
 }
 

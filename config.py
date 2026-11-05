@@ -57,7 +57,7 @@ DATASET_NUM_CLASSES = {
 # Grouped by family for analysis layer
 HOMOGENEOUS_MODELS  = ["gcn", "graphsage", "gat"]
 RELATIONAL_MODELS   = ["rgcn"]
-HETERO_MODELS       = ["hgt"]              # native HeteroData, no flattening
+HETERO_MODELS       = ["hgt", "simplehgn"] # native HeteroData input (no padding)
 KGE_MODELS          = ["transe", "distmult", "complex"]
 MODELS              = (HOMOGENEOUS_MODELS + RELATIONAL_MODELS
                        + HETERO_MODELS + KGE_MODELS)
@@ -92,6 +92,7 @@ GNN_SEARCH_SPACE = {
 MODEL_SEARCH_EXTRAS = {
     "gat": {"heads": [2, 4, 8]},           # attention heads
     "hgt": {"heads": [2, 4, 8]},           # matches GAT for family symmetry
+    "simplehgn": {"heads": [2, 4, 8]},     # attention heads (hidden layers)
 }
 
 # KGE search: one trial = phase 1 (embeddings) + phase 2 (MLP classifier),
@@ -111,11 +112,11 @@ KGE_NEG_PER_POS = 1                        # negatives per positive triple
 KGE_MARGIN      = 1.0                      # TransE margin ranking loss
 
 # Number of trials for random and Bayesian search
-RANDOM_SEARCH_TRIALS  = 5 #30
-BAYESIAN_SEARCH_TRIALS = 5 #40
+RANDOM_SEARCH_TRIALS  = 2 #30
+BAYESIAN_SEARCH_TRIALS = 2 #40
 
 # training
-MAX_EPOCHS              = 200          # hard safety ceiling (protocol normally stops via LR decay)
+MAX_EPOCHS              = 100          # hard safety ceiling (protocol normally stops via LR decay)
 EARLY_STOPPING_PATIENCE = 20           # legacy fallback if lr_decay disabled
 MIN_EPOCHS              = 10           # don't stop before this regardless
 
@@ -123,11 +124,11 @@ MIN_EPOCHS              = 10           # don't stop before this regardless
 # ReduceLROnPlateau — halve the LR when val loss stalls for LR_DECAY_PATIENCE
 # epochs; stop training once the LR falls below LR_MIN.
 LR_DECAY_FACTOR   = 0.5
-LR_DECAY_PATIENCE = 10                 # epochs without val improvement before halving
+LR_DECAY_PATIENCE = 5                 # epochs without val improvement before halving
 LR_MIN            = 1e-6               # training stops when LR decays below this
 
 # inference
-INFERENCE_RUNS = 10                    # forward passes per trained model
+INFERENCE_RUNS = 5                    # forward passes per trained model
 
 # smoke-test mode (set by slurm/smoke.slurm): tiny budgets that only prove
 # the cluster path works end to end — never used for thesis results

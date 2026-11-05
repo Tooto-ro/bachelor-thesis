@@ -13,7 +13,7 @@ def test_datasets_defined():
 
 
 def test_models_defined():
-    assert len(config.MODELS) == 8
+    assert len(config.MODELS) == 9
     # all three families present
     assert set(config.HOMOGENEOUS_MODELS).issubset(set(config.MODELS))
     assert set(config.RELATIONAL_MODELS).issubset(set(config.MODELS))
