@@ -112,11 +112,11 @@ KGE_NEG_PER_POS = 1                        # negatives per positive triple
 KGE_MARGIN      = 1.0                      # TransE margin ranking loss
 
 # Number of trials for random and Bayesian search
-RANDOM_SEARCH_TRIALS  = 2 #30
-BAYESIAN_SEARCH_TRIALS = 2 #40
+RANDOM_SEARCH_TRIALS  = 30 #30
+BAYESIAN_SEARCH_TRIALS = 40 #40
 
 # training
-MAX_EPOCHS              = 100          # hard safety ceiling (protocol normally stops via LR decay)
+MAX_EPOCHS              = 500          # hard safety ceiling (protocol normally stops via LR decay)
 EARLY_STOPPING_PATIENCE = 20           # legacy fallback if lr_decay disabled
 MIN_EPOCHS              = 10           # don't stop before this regardless
 
@@ -124,7 +124,7 @@ MIN_EPOCHS              = 10           # don't stop before this regardless
 # ReduceLROnPlateau — halve the LR when val loss stalls for LR_DECAY_PATIENCE
 # epochs; stop training once the LR falls below LR_MIN.
 LR_DECAY_FACTOR   = 0.5
-LR_DECAY_PATIENCE = 5                 # epochs without val improvement before halving
+LR_DECAY_PATIENCE = 10                 # epochs without val improvement before halving
 LR_MIN            = 1e-6               # training stops when LR decays below this
 
 # inference

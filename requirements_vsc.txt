@@ -1,29 +1,19 @@
-# ── VSC-5 / CUDA 12.1 (A40 GPU) ───────────────────────────────────────────────
-# install with:
-#   pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cu121
-#   pip install torch-scatter torch-sparse torch-cluster -f https://data.pyg.org/whl/torch-2.3.0+cu121.html
-#   pip install -r requirements-vsc5.txt
+# requirements_vsc.txt — cluster environment (installed into thesis.sif by thesis.def)
+# VSC-5: NVIDIA A40 (sm_86) -> stable PyTorch with CUDA 12.1 wheels.
+# Only what jobs need on the cluster; analysis/plotting runs on the laptop.
 
-# foundation
-python-dotenv==1.0.1
-psycopg2-binary==2.9.9
-sqlalchemy==2.0.30
-boto3==1.34.69
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.3.0+cu121
 
-# ml — pyg and friends (torch installed separately above)
+# graph learning (PyG works without torch-scatter/torch-sparse extras)
 torch-geometric==2.5.3
 
-# data
+# search + metrics
+optuna==3.6.1
 scikit-learn==1.4.2
 numpy==1.26.4
 pandas==2.2.2
-optuna==3.6.1
 
-# profiling
+# config / profiling
+python-dotenv==1.0.1
 psutil==5.9.8
-
-# analysis
-plotly==5.22.0
-matplotlib==3.9.0
-seaborn==0.13.2
-scipy==1.13.0

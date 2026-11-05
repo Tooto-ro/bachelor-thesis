@@ -1,6 +1,6 @@
 # thesis.def — Apptainer recipe for the thesis environment on VSC-5.
 #
-# The image holds ONLY the environment (Python + libraries + PyG patch).
+# The image holds ONLY the environment (Python + libraries).
 # The code is NOT inside: jobs run the cloned repo, so code changes need a
 # git pull, not a rebuild. Rebuild only when requirements change:
 #     bash setup_vsc.sh --rebuild
@@ -21,13 +21,12 @@ From: python:3.11-slim
 
 %files
     requirements_vsc.txt /opt/thesis/requirements.txt
-    local/patch_pyg.py   /opt/thesis/patch_pyg.py
 
 %post
     pip install --no-cache-dir --upgrade pip
     pip install --no-cache-dir -r /opt/thesis/requirements.txt
-    # torch >= 2.6 changed torch.load's weights_only default; patch PyG once
-    python /opt/thesis/patch_pyg.py
+    # No PyG patch needed: torch 2.3 still defaults torch.load to
+    # weights_only=False (the laptop's patch_pyg.py is for torch >= 2.6 only).
 
 %environment
     export PYTHONUNBUFFERED=1
