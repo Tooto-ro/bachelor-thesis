@@ -1,11 +1,12 @@
 """
 training/trainer.py
-The shared training loop for all GNN models (GCN, GraphSAGE, GAT, RGCN, RGAT).
+The shared training loop for all GNN models (GCN, GraphSAGE, GAT, RGCN, HGT,
+Simple-HGN).
 
 One function, train_model(), handles the full cycle:
     - move data to device
     - set up optimizer from hyperparams
-    - training loop with early stopping
+    - training loop with the LR-decay protocol (stop when LR < lr_min)
     - wrap in Profiler (energy/time/vram)
     - compute final test metrics + train_val_gap
     - save checkpoint to CHECKPOINT_DIR/{run_id}.pt
@@ -112,7 +113,7 @@ def train_model(model, data: dict, hyperparams: dict,
     best_val_loss     = float("inf")
     best_train_loss   = float("inf")
     convergence_epoch = max_epochs
-    patience_counter  = 0
+    epochs_run        = 0
     best_state        = None
     best_val_metrics  = {}
     history           = []   # per-epoch record, returned to caller (not stored in DB)
@@ -125,6 +126,7 @@ def train_model(model, data: dict, hyperparams: dict,
         extra_context = {"num_params": num_params, **hyperparams},
     ) as prof:
         for epoch in range(1, max_epochs + 1):
+            epochs_run = epoch
             # ── train step ─────────────────────────────────────────────────────
             model.train()
             optimizer.zero_grad()
@@ -141,18 +143,15 @@ def train_model(model, data: dict, hyperparams: dict,
                 tl, labels, _, val_mask, _ = _masked_logits_and_labels(out, data)
                 val_loss = F.cross_entropy(tl[val_mask], labels[val_mask]).item()
 
-            # ── early stopping bookkeeping ─────────────────────────────────────
+            # ── best-epoch bookkeeping (weights restored after training) ───────
             if val_loss < best_val_loss:
                 best_val_loss     = val_loss
                 best_train_loss   = loss.item()
                 convergence_epoch = epoch
-                patience_counter  = 0
                 best_state        = {k: v.detach().cpu().clone()
                                      for k, v in model.state_dict().items()}
                 # val metrics at the best epoch — used by search for selection
                 best_val_metrics  = compute_metrics(tl, labels, val_mask)
-            else:
-                patience_counter += 1
 
             # LR decay protocol: halve LR when val loss plateaus
             scheduler.step(val_loss)
@@ -176,6 +175,9 @@ def train_model(model, data: dict, hyperparams: dict,
             # stop when the LR has decayed to negligible — model has converged
             if epoch >= min_epochs and current_lr < lr_min:
                 break
+
+        # actual epochs (not max_epochs) -> correct time_per_epoch_s
+        prof.epochs_run = epochs_run
 
     # ── restore best weights ───────────────────────────────────────────────────
     if best_state is not None:
@@ -203,6 +205,7 @@ def train_model(model, data: dict, hyperparams: dict,
         **prof.result,
         **test_metrics,
         "convergence_epoch": convergence_epoch,
+        "epochs_run":        epochs_run,
         "train_val_gap":     train_val_gap,
         "num_params":        num_params,
         "val_accuracy":      best_val_metrics.get("accuracy"),

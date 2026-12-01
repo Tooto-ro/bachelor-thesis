@@ -15,7 +15,8 @@ import pytest
 
 import config
 import db
-from training.search import run_search
+import training.search as search
+from training.search import run_search, _random_configs, _grid_configs
 
 # a tiny space: 2*2 = 4 grid combos, each capped at 5 epochs
 TINY_SPACE = {
@@ -128,7 +129,8 @@ def test_bayesian_search_completes(cleanup):
 
     row = db.get_training_run(run_id)
     assert row["status"] == "completed"
-    assert row["search_n_trials"] == 3          # patched BAYESIAN_SEARCH_TRIALS
+    # repeated suggestions are not retrained, so <= the trial budget
+    assert 1 <= row["search_n_trials"] <= 3     # patched BAYESIAN_SEARCH_TRIALS
     assert row["hyperparams"]["lr"] in TINY_SPACE["lr"]
 
 
@@ -228,3 +230,71 @@ def test_reuse_without_clean_run_fails(files_backend):
                                   search_strategy="reuse", status="failed")
     assert len(rows) == 1
     assert rows[0]["error_message"] is not None
+
+
+# ── distinct configs (no repeated trainings) ───────────────────────────────────
+
+SPACE_48 = {"lr": [1e-3, 1e-4], "hidden_dim": [64, 128, 256],
+            "num_layers": [2, 3], "dropout": [0.3, 0.5],
+            "weight_decay": [0.0, 1e-5]}
+
+
+def test_random_configs_are_distinct():
+    cfgs = _random_configs(SPACE_48, 30, seed=42)
+    assert len(cfgs) == 30
+    assert len({tuple(sorted(c.items())) for c in cfgs}) == 30
+    grid = _grid_configs(SPACE_48)
+    assert all(c in grid for c in cfgs)
+
+
+def test_random_configs_reproducible_per_seed():
+    assert _random_configs(SPACE_48, 30, 42) == _random_configs(SPACE_48, 30, 42)
+    assert _random_configs(SPACE_48, 30, 42) != _random_configs(SPACE_48, 30, 123)
+
+
+def test_random_configs_capped_at_grid_size():
+    cfgs = _random_configs(TINY_SPACE, 10, seed=42)     # grid has 4 configs
+    assert len(cfgs) == 4
+
+
+@pytest.fixture
+def fake_training(monkeypatch, files_backend):
+    """Replace data loading, model building and training with fast fakes and
+    record every config that would actually be trained."""
+    trained = []
+
+    def fake_train(model, data, hyperparams, run_id, logger=None, device=None):
+        trained.append(dict(hyperparams))
+        # deterministic score per config so the winner is well-defined
+        score = hyperparams["lr"] * 10 + hyperparams["hidden_dim"] / 1000
+        return {"val_macro_f1": score, "val_accuracy": score,
+                "energy_wh": 0.01, "wall_time_s": 0.1, "accuracy": score,
+                "history": []}
+
+    monkeypatch.setattr(search, "_prepare_data", lambda *a, **k: {})
+    monkeypatch.setattr(search, "_build_model", lambda *a, **k: None)
+    monkeypatch.setattr(search, "train_model", fake_train)
+    return trained
+
+
+def test_random_search_trains_each_config_once(fake_training, monkeypatch):
+    monkeypatch.setattr(config, "GNN_SEARCH_SPACE", SPACE_48)
+    monkeypatch.setattr(config, "RANDOM_SEARCH_TRIALS", 30)
+    run_id = run_search("gcn", "dblp", "random", seed=42)
+
+    keys = [tuple(sorted(c.items())) for c in fake_training]
+    assert len(keys) == 30 == len(set(keys))
+    assert db.get_training_run(run_id)["search_n_trials"] == 30
+
+
+def test_bayesian_repeats_are_not_retrained(fake_training, monkeypatch):
+    """TINY_SPACE has only 4 configs, so 12 suggestions must repeat;
+    each config may be trained at most once."""
+    monkeypatch.setattr(config, "BAYESIAN_SEARCH_TRIALS", 12)
+    run_id = run_search("gcn", "dblp", "bayesian", seed=42)
+
+    keys = [tuple(sorted(c.items())) for c in fake_training]
+    assert len(keys) == len(set(keys)) <= 4
+    row = db.get_training_run(run_id)
+    assert row["search_n_trials"] == len(keys)
+    assert row["status"] == "completed"

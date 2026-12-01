@@ -7,7 +7,6 @@ Postgres, or MinIO. Verifies the training loop runs, returns the right
 metrics, saves a checkpoint, and actually learns.
 """
 
-import shutil
 from pathlib import Path
 
 import torch
@@ -76,14 +75,10 @@ def make_learnable_data(n_nodes=200, in_dim=16, num_classes=3, seed=0):
 
 
 @pytest.fixture
-def cleanup_checkpoints():
-    """Remove any checkpoints created during a test."""
-    created = []
-    yield created
-    for run_id in created:
-        p = Path(config.CHECKPOINT_DIR) / f"{run_id}.pt"
-        if p.exists():
-            p.unlink()
+def cleanup_checkpoints(monkeypatch, tmp_path):
+    """Checkpoints go to a temporary folder, never the real one."""
+    monkeypatch.setattr(config, "CHECKPOINT_DIR", str(tmp_path))
+    yield []
 
 
 def test_returns_metrics_dict(cleanup_checkpoints):
@@ -113,7 +108,8 @@ def test_metrics_have_expected_keys(cleanup_checkpoints):
         run_id=run_id,
     )
     for key in ["accuracy", "macro_f1", "weighted_f1",
-                "convergence_epoch", "train_val_gap", "num_params",
+                "convergence_epoch", "epochs_run", "train_val_gap",
+                "num_params",
                 "wall_time_s", "energy_wh",
                 "val_accuracy", "val_macro_f1"]:
         assert key in metrics, f"missing {key}"
@@ -220,3 +216,23 @@ def test_logger_receives_events(cleanup_checkpoints):
     assert "training.started" in logger.events
     assert "training.completed" in logger.events
     assert "epoch.completed" in logger.events
+
+def test_epochs_run_and_time_per_epoch(cleanup_checkpoints):
+    """The LR-decay rule stops early; time_per_epoch must use the epochs
+    actually run, not max_epochs."""
+    data  = make_learnable_data()
+    model = GCN(in_dim=data["d_max"], hidden_dim=16, out_dim=data["num_classes"])
+    MAX = 200
+    # lr_min above the start LR: the stop rule fires as soon as min_epochs
+    # is reached, so exactly 3 epochs run (deterministic)
+    metrics = train_model(
+        model, data,
+        hyperparams={"lr": 0.01, "max_epochs": MAX, "min_epochs": 3,
+                     "lr_min": 0.02},
+        run_id="test-trainer-epochs",
+    )
+    assert metrics["epochs_run"] == 3
+    assert metrics["convergence_epoch"] <= metrics["epochs_run"]
+    assert metrics["time_per_epoch_s"] == pytest.approx(
+        metrics["wall_time_s"] / metrics["epochs_run"], rel=1e-2)
+    assert len(metrics["history"]) == metrics["epochs_run"]

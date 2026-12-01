@@ -5,14 +5,19 @@ Hyperparameter search — executes one cell of the experiment matrix:
 
 Strategies:
     grid     — every combination of the search space
-    random   — RANDOM_SEARCH_TRIALS random combinations (seeded)
+    random   — RANDOM_SEARCH_TRIALS DISTINCT combinations, sampled without
+               replacement from the grid (seeded; capped at the grid size)
     bayesian — BAYESIAN_SEARCH_TRIALS Optuna TPE suggestions (in-memory
-               study: one search per job, no shared storage needed)
+               study: one search per job, no shared storage needed).
+               A config TPE suggests again is answered from a cache, not
+               retrained, so it costs no energy.
 
 Each trial is a FULL training via train_model(). The trial with the best
 validation macro-F1 wins: its checkpoint and metrics become the final
 result stored in the training table, together with the aggregate cost of
 the whole search (search_total_energy_wh / _time_s / _n_trials).
+search_n_trials counts the configs actually trained (bayesian repeats are
+not counted, and neither are failed trials).
 
 Error handling (two levels):
     trial-level  — a failing trial (e.g. CUDA OOM) is logged as a
@@ -128,8 +133,16 @@ def _grid_configs(space: dict) -> list[dict]:
 
 
 def _random_configs(space: dict, n: int, seed: int) -> list[dict]:
+    """n distinct configs sampled without replacement from the full grid
+    (all of them if the grid is smaller than n). Same seed -> same list."""
     rng = pyrandom.Random(seed)
-    return [{k: rng.choice(v) for k, v in space.items()} for _ in range(n)]
+    grid = _grid_configs(space)
+    return rng.sample(grid, min(n, len(grid)))
+
+
+def _config_key(hp: dict) -> tuple:
+    """Hashable identity of a config (for detecting repeated suggestions)."""
+    return tuple(sorted(hp.items()))
 
 
 def _best_clean_config(model_name: str, dataset_name: str) -> dict:
@@ -269,15 +282,36 @@ def run_search(model_name: str, dataset_name: str,
                 sampler    = optuna.samplers.TPESampler(seed=seed),
             )
 
+            # TPE may suggest a config it has already tried: answer repeats
+            # from this cache instead of retraining (no energy spent).
+            seen = {}                             # config key -> score / None
+            n_duplicates = 0
+
             def objective(trial: "optuna.Trial") -> float:
+                nonlocal n_duplicates
                 hp = {k: trial.suggest_categorical(k, v)
                       for k, v in space.items()}
-                score = run_trial(trial.number, hp)
+                key = _config_key(hp)
+                if key in seen:
+                    n_duplicates += 1
+                    score = seen[key]
+                    logger.log("search.trial", {
+                        "trial": trial.number, "config": hp,
+                        "status": "duplicate", "val_macro_f1": score,
+                    })
+                else:
+                    score = run_trial(trial.number, hp)
+                    seen[key] = score
                 if score is None:
                     raise optuna.TrialPruned()    # failed trial: prune, continue
                 return score
 
             study.optimize(objective, n_trials=config.BAYESIAN_SEARCH_TRIALS)
+            logger.log("search.bayesian_summary", {
+                "suggestions": config.BAYESIAN_SEARCH_TRIALS,
+                "distinct_configs": len(seen),
+                "duplicates": n_duplicates,
+            })
 
         # ── conclude ───────────────────────────────────────────────────────────
         if best["config"] is None:

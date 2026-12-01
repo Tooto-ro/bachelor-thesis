@@ -141,3 +141,25 @@ def test_attention_residual_across_head_counts():
     out, alpha = conv(x, ei, et, prev_alpha=prev)
     assert alpha.shape == (4, 1)
     assert out.shape == (5, 1, 3)
+
+
+def test_isolated_target_type():
+    """Self-loops keep every node type connected, so removing every relation
+    into the target type must still work."""
+    model = make_model()
+    d = het_data()
+    del d["edge_index_dict"][("author", "writes", "paper")]
+    del d["edge_index_dict"][("paper", "rev_writes", "author")]
+    out = model(d)
+    assert out.shape == (COUNTS[TARGET], N_CLASSES)
+    assert torch.isfinite(out).all()
+
+
+def test_edge_type_with_zero_edges():
+    model = make_model()
+    d = het_data()
+    d["edge_index_dict"][("paper", "rev_writes", "author")] = \
+        torch.empty(2, 0, dtype=torch.long)
+    out = model(d)
+    assert out.shape == (COUNTS[TARGET], N_CLASSES)
+    assert torch.isfinite(out).all()

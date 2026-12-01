@@ -12,8 +12,9 @@ torch-geometric==2.5.3
 optuna==3.6.1
 scikit-learn==1.4.2
 numpy==1.26.4
-pandas==2.2.2
 
-# config / profiling
+# config
 python-dotenv==1.0.1
-psutil==5.9.8
+
+# energy measurement (NVML bindings — imported as `pynvml`)
+nvidia-ml-py>=12.535,<13

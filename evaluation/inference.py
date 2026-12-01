@@ -7,14 +7,20 @@ Flow (the DB is the source of truth for model reconstruction):
         -> fetch training row (model name, dataset, winning hyperparams)
         -> rebuild the model architecture from hyperparams
         -> load the checkpoint  checkpoints/{run_id}.pt
-        -> INFERENCE_RUNS timed forward passes over the full graph
-        -> aggregate: latency p50/p95/mean, throughput (test nodes/s)
-        -> profiled as one session (energy, vram, power)
-        -> one row in the inference table (raw latencies kept as JSONB)
+        -> one warmup pass (not measured)
+        -> one profiled session of synchronized full-graph forward passes:
+             * latency: the first INFERENCE_RUNS passes -> p50/p95/mean,
+               throughput (test nodes / p50); raw values kept as JSONB
+             * energy: passes continue until the session has lasted at least
+               INFERENCE_MIN_DURATION_S, so every model is measured over a
+               long, comparable window; energy is reported for the whole
+               session and per pass (energy_per_pass_wh)
+        -> one row in the inference table
 
 Latency = time of one full-graph forward pass (the model classifies all
 nodes at once; throughput is expressed per TEST node since those are the
-nodes being evaluated).
+nodes being evaluated). Passes are not logged individually — the raw
+latencies are stored in the row.
 
 Usage:
     from evaluation.inference import run_inference
@@ -189,32 +195,39 @@ def run_inference(training_run_id: str, device=None) -> str:
         if device.type == "cuda":
             torch.cuda.synchronize()
 
-        # ── measured passes, profiled as one session ───────────────────────────
-        # the Profiler itself logs inference.started / inference.completed
+        # ── measured session ───────────────────────────────────────────────────
+        # Every pass is synchronized and timed. The first INFERENCE_RUNS
+        # latencies feed the latency statistics; passes then continue until the
+        # session lasts >= INFERENCE_MIN_DURATION_S (energy window).
+        # The Profiler logs inference.started / inference.completed.
+        n_latency    = config.INFERENCE_RUNS
+        min_duration = config.INFERENCE_MIN_DURATION_S
         latencies_ms = []
+        n_passes     = 0
         with Profiler(
             run_id        = inference_id,
             logger        = logger,
             phase         = "inference",
             extra_context = {
                 "training_run_id": training_run_id,
-                "n_passes":        config.INFERENCE_RUNS,
+                "n_passes":        n_latency,
+                "min_duration_s":  min_duration,
                 "n_test_nodes":    n_test_nodes,
             },
         ) as prof:
+            t_start = time.perf_counter()
             with torch.no_grad():
-                for i in range(config.INFERENCE_RUNS):
+                while True:
                     t0 = time.perf_counter()
                     model(data)
                     if device.type == "cuda":
                         torch.cuda.synchronize()
-                    latency_ms = (time.perf_counter() - t0) * 1000
-                    latencies_ms.append(latency_ms)
-
-                    logger.log("inference.pass", {
-                        "pass":       i,
-                        "latency_ms": round(latency_ms, 4),
-                    })
+                    t1 = time.perf_counter()
+                    if n_passes < n_latency:
+                        latencies_ms.append((t1 - t0) * 1000)
+                    n_passes += 1
+                    if n_passes >= n_latency and t1 - t_start >= min_duration:
+                        break
 
         # ── aggregate ──────────────────────────────────────────────────────────
         lat = np.array(latencies_ms)
@@ -224,8 +237,16 @@ def run_inference(training_run_id: str, device=None) -> str:
         # nodes evaluated per second, based on median pass time
         throughput   = n_test_nodes / (latency_p50 / 1000)
 
+        energy_wh = prof.result.get("energy_wh")
+        energy_per_pass_wh = (energy_wh / n_passes
+                              if energy_wh is not None else None)
+
         metrics = {
             **prof.result,
+            "energy_passes":          n_passes,
+            "energy_per_pass_wh":     (round(energy_per_pass_wh, 12)
+                                       if energy_per_pass_wh is not None
+                                       else None),
             "latency_p50_ms":         round(latency_p50, 4),
             "latency_p95_ms":         round(latency_p95, 4),
             "latency_mean_ms":        round(latency_mean, 4),
@@ -240,6 +261,9 @@ def run_inference(training_run_id: str, device=None) -> str:
             "latency_p95_ms":         metrics["latency_p95_ms"],
             "throughput_nodes_per_s": metrics["throughput_nodes_per_s"],
             "energy_wh":              metrics.get("energy_wh"),
+            "energy_per_pass_wh":     metrics["energy_per_pass_wh"],
+            "energy_passes":          n_passes,
+            "energy_method":          metrics.get("energy_method"),
         })
         logger.flush()
         logger.close()

@@ -128,14 +128,16 @@ LR_DECAY_PATIENCE = 10                 # epochs without val improvement before h
 LR_MIN            = 1e-6               # training stops when LR decays below this
 
 # inference
-INFERENCE_RUNS = 5                    # forward passes per trained model
+INFERENCE_RUNS = 1000                  # forward passes per trained model
+INFERENCE_MIN_DURATION_S = 60            # minimum length of the energy window (s)
 
 # smoke-test mode (set by slurm/smoke.slurm): tiny budgets that only prove
 # the cluster path works end to end — never used for thesis results
 if os.getenv("THESIS_SMOKE") == "1":
-    RANDOM_SEARCH_TRIALS   = 2
+    RANDOM_SEARCH_TRIALS = 2
     BAYESIAN_SEARCH_TRIALS = 2
-    MAX_EPOCHS             = 5
+    MAX_EPOCHS = 5
+    INFERENCE_MIN_DURATION_S = 2
 
 # paths
 # DATA_ROOT is the base for everything a run reads or writes. Default "."

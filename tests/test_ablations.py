@@ -136,3 +136,94 @@ def test_remove_unknown_type_raises():
     r = fresh()
     with pytest.raises(ValueError):
         apply_ablation(r, parse_spec("remove_node_type:banana"), seed=42)
+
+# ── direction consistency (sparsify / shuffle) ────────────────────────────────
+
+def _edge_set(ei):
+    return set(map(tuple, ei.t().tolist()))
+
+
+def _assert_reverse_is_mirror(data):
+    """Every relation with a reverse type must be its exact mirror."""
+    for (s, rel, d) in data.edge_types:
+        rev = [et for et in data.edge_types if et[0] == d and et[2] == s]
+        if s != d and len(rev) == 1:
+            assert _edge_set(data[(s, rel, d)].edge_index) == \
+                   _edge_set(data[rev[0]].edge_index.flip(0))
+
+
+def test_sparsify_keeps_directions_consistent():
+    r = fresh()
+    apply_ablation(r, parse_spec("sparsify:0.25"), seed=42)
+    _assert_reverse_is_mirror(r["data"])
+
+
+def test_sparsify_only_removes():
+    r, orig = fresh(), fresh()
+    apply_ablation(r, parse_spec("sparsify:0.25"), seed=42)
+    for et in r["data"].edge_types:
+        assert _edge_set(r["data"][et].edge_index) <= \
+               _edge_set(orig["data"][et].edge_index)
+
+
+def test_shuffle_keeps_directions_consistent():
+    r = fresh()
+    apply_ablation(r, parse_spec("shuffle_edge_type:author-paper"), seed=42)
+    _assert_reverse_is_mirror(r["data"])
+
+
+def test_sparsify_pairs_same_type_reverse():
+    """ACM-style cite/ref (paper->paper both ways) must be paired too."""
+    from torch_geometric.data import HeteroData
+    data = HeteroData()
+    data["paper"].x = torch.randn(20, 4)
+    pairs = torch.cartesian_prod(torch.arange(20), torch.arange(20))
+    pairs = pairs[pairs[:, 0] != pairs[:, 1]]
+    pick = torch.randperm(len(pairs), generator=torch.Generator().manual_seed(0))[:40]
+    cite = pairs[pick].t().contiguous()
+    data["paper", "cite", "paper"].edge_index = cite
+    data["paper", "ref", "paper"].edge_index  = cite.flip(0)
+    apply_ablation({"data": data, "target": "paper"},
+                   parse_spec("sparsify:0.25"), seed=42)
+    assert data["paper", "cite", "paper"].edge_index.shape[1] == 30
+    assert _edge_set(data["paper", "ref", "paper"].edge_index) == \
+           _edge_set(data["paper", "cite", "paper"].edge_index.flip(0))
+
+
+# ── pairing per real dataset (guards against silent unpaired fallback) ────────
+
+EXPECTED_PAIRS = {
+    "dblp": [{"author", "paper"}, {"paper", "term"}, {"paper", "conference"}],
+    "acm":  [{"paper"}, {"paper", "author"}, {"paper", "subject"},
+             {"paper", "term"}],                          # {"paper"} = cite/ref
+    "imdb": [{"movie", "director"}, {"movie", "actor"}, {"movie", "keyword"}],
+}
+
+
+@pytest.mark.parametrize("name", ["dblp", "acm", "imdb"])
+def test_all_reverse_pairs_found(name):
+    from experiments.ablations import _mirror_groups
+    data = load(name)["data"]
+    groups, _ = _mirror_groups(data, list(data.edge_types))
+
+    assert all(rev is not None for _, rev in groups), \
+        f"unpaired edge types: {[f for f, r in groups if r is None]}"
+    found = sorted([{f[0], f[2]} for f, _ in groups], key=sorted)
+    assert found == sorted(EXPECTED_PAIRS[name], key=sorted)
+
+
+@pytest.mark.parametrize("name", ["dblp", "acm", "imdb"])
+def test_sparsify_mirror_and_counts_per_dataset(name):
+    from experiments.ablations import _mirror_groups
+    p = 0.25
+    r = load(name)
+    data = r["data"]
+    groups, _ = _mirror_groups(data, list(data.edge_types))
+    n_before = {et: data[et].edge_index.shape[1] for et in data.edge_types}
+
+    apply_ablation(r, parse_spec(f"sparsify:{p}"), seed=42)
+
+    for fwd, rev in groups:
+        assert data[fwd].edge_index.shape[1] == int(n_before[fwd] * (1 - p))
+        assert _edge_set(data[rev].edge_index) == \
+               _edge_set(data[fwd].edge_index.flip(0))

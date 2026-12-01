@@ -69,13 +69,10 @@ def make_kge_data(seed=0):
 
 
 @pytest.fixture
-def cleanup_checkpoints():
-    created = []
-    yield created
-    for run_id in created:
-        p = Path(config.CHECKPOINT_DIR) / f"{run_id}.pt"
-        if p.exists():
-            p.unlink()
+def cleanup_checkpoints(monkeypatch, tmp_path):
+    """Checkpoints go to a temporary folder, never the real one."""
+    monkeypatch.setattr(config, "CHECKPOINT_DIR", str(tmp_path))
+    yield []
 
 
 @pytest.mark.parametrize("model_name", list(KGE_MODEL_REGISTRY))
@@ -90,8 +87,8 @@ def test_pipeline_runs_all_models(model_name, cleanup_checkpoints):
     metrics = train_kge_model(model, data, HP, run_id=run_id)
 
     for key in ["accuracy", "macro_f1", "val_macro_f1", "convergence_epoch",
-                "train_val_gap", "num_params", "wall_time_s", "energy_wh",
-                "history"]:
+                "epochs_run", "train_val_gap", "num_params", "wall_time_s",
+                "energy_wh", "history"]:
         assert key in metrics, f"missing {key}"
     assert 0.0 <= metrics["accuracy"] <= 1.0
 
@@ -169,3 +166,54 @@ def test_num_params_counts_both_parts(cleanup_checkpoints):
 
     metrics = train_kge_model(model, data, HP, run_id=run_id)
     assert metrics["num_params"] > n_kge     # kge + mlp
+
+def test_epochs_run_covers_both_phases(cleanup_checkpoints):
+    torch.manual_seed(0)
+    data  = make_kge_data()
+    model = build_kge_model("transe", data, HP)
+    m = train_kge_model(model, data, HP, run_id="test-kge-epochs")
+
+    assert m["epochs_run"] == m["phase1_epochs"] + m["phase2_epochs"]
+    assert m["epochs_run"] == len(m["history"])
+    assert m["time_per_epoch_s"] == pytest.approx(
+        m["wall_time_s"] / m["epochs_run"], rel=1e-2)
+
+
+def test_phase1_best_epoch_is_lowest_val_loss(cleanup_checkpoints):
+    """Phase 1 must keep the embeddings of its best-validation epoch."""
+    torch.manual_seed(0)
+    data  = make_kge_data()
+    model = build_kge_model("distmult", data, HP)
+    m = train_kge_model(model, data, HP, run_id="test-kge-best")
+
+    p1 = [h for h in m["history"] if h["phase"] == 1]
+    best = min(p1, key=lambda h: h["val_loss"])
+    assert m["phase1_best_epoch"] == best["epoch"]
+
+
+def test_phase1_restores_best_embeddings(cleanup_checkpoints, monkeypatch):
+    """The checkpointed embeddings must be the best-epoch snapshot, not the
+    last epoch's (checked by recording the state at every epoch)."""
+    import training.kge_trainer as kt
+
+    torch.manual_seed(0)
+    data  = make_kge_data()
+    model = build_kge_model("transe", data, HP)
+
+    snapshots = {}
+    original_loss = type(model).loss
+
+    def recording_loss(self, pos, neg):
+        # called in eval mode once per epoch for validation
+        if not self.training:
+            snapshots[len(snapshots) + 1] = \
+                self.entity_embedding.weight.detach().clone()
+        return original_loss(self, pos, neg)
+
+    monkeypatch.setattr(type(model), "loss", recording_loss)
+    m = kt.train_kge_model(model, data, HP, run_id="test-kge-restore")
+
+    state = torch.load(Path(config.CHECKPOINT_DIR) / "test-kge-restore.pt",
+                       map_location="cpu", weights_only=False)
+    saved = state["kge"]["entity_embedding.weight"]
+    assert torch.equal(saved, snapshots[m["phase1_best_epoch"]].cpu())

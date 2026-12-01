@@ -81,3 +81,51 @@ def test_gradients_flow():
     model = make_model()
     model(het_data()).sum().backward()
     assert any(p.grad is not None for p in model.parameters())
+
+# ── node types without incoming edges (ablations) ──────────────────────────────
+
+def _without(*edge_types):
+    d = het_data()
+    for et in edge_types:
+        del d["edge_index_dict"][et]
+    return d
+
+
+def test_isolated_target_type():
+    """remove_edge_type:author-paper on DBLP leaves the target type with no
+    edges at all; the model must still classify it (from its own features)."""
+    model = make_model()
+    d = _without(("author", "writes", "paper"),
+                 ("paper", "rev_writes", "author"))
+    out = model(d)
+    assert out.shape == (COUNTS[TARGET], N_CLASSES)
+    assert torch.isfinite(out).all()
+
+
+def test_isolated_non_target_type():
+    """venue only receives published_in edges; removing them isolates it."""
+    model = make_model()
+    out = model(_without(("paper", "published_in", "venue")))
+    assert out.shape == (COUNTS[TARGET], N_CLASSES)
+
+
+def test_edge_type_with_zero_edges():
+    """Sparsify can leave an edge type present but empty."""
+    model = make_model()
+    d = het_data()
+    d["edge_index_dict"][("paper", "rev_writes", "author")] = \
+        torch.empty(2, 0, dtype=torch.long)
+    out = model(d)
+    assert out.shape == (COUNTS[TARGET], N_CLASSES)
+    assert torch.isfinite(out).all()
+
+
+def test_isolated_target_gradients_flow():
+    """Training must still work: the target's projection and the output
+    layer receive gradients even with no messages."""
+    model = make_model()
+    d = _without(("author", "writes", "paper"),
+                 ("paper", "rev_writes", "author"))
+    model(d).sum().backward()
+    assert model.in_proj[TARGET].weight.grad is not None
+    assert model.out.weight.grad is not None

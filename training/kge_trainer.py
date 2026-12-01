@@ -5,14 +5,16 @@ Two-phase trainer for KGE models (TransE, DistMult, ComplEx).
 Phase 1 — embedding training (link prediction):
     minibatches of positive triples (90% split) vs sampled negatives,
     model-specific loss (margin ranking or BCE), LR-decay protocol.
+    Validation loss uses ONE fixed set of negatives (sampled once), and the
+    embeddings from the best-validation epoch are restored before phase 2.
 Phase 2 — node classification:
     freeze embeddings, train a 2-layer MLP on the target nodes' embedding
     rows using the standard 60/20/20 node split — same test set as the
     GNN models, so final metrics are directly comparable.
 
 Both phases run inside ONE profiler session: the training row's energy is
-the full cost of producing the model. The per-phase wall-time breakdown is
-logged as a kge.phase_breakdown event.
+the full cost of producing the model. epochs_run counts the epochs of both
+phases. The per-phase breakdown is logged as a kge.phase_breakdown event.
 
 The checkpoint stores both parts: {"kge": ..., "mlp": ...}.
 
@@ -147,6 +149,12 @@ def train_kge_model(model, data: dict, hyperparams: dict,
         n_train = train_triples.shape[0]
         phase1_epochs = 0
 
+        # fixed validation negatives: the val loss must be comparable across
+        # epochs, both for the LR scheduler and for picking the best epoch
+        val_neg = sample_negatives(val_triples, data["num_entities"],
+                                   seed=0).to(device)
+        best_p1_loss, best_p1_epoch, best_p1_state = float("inf"), 0, None
+
         for epoch in range(1, max_epochs + 1):
             model.train()
             perm = torch.randperm(n_train, device=device)
@@ -166,9 +174,12 @@ def train_kge_model(model, data: dict, hyperparams: dict,
             # validation loss on the 5% val triples
             model.eval()
             with torch.no_grad():
-                val_neg  = sample_negatives(val_triples,
-                                            data["num_entities"], seed=epoch)
-                val_loss = model.loss(val_triples, val_neg.to(device)).item()
+                val_loss = model.loss(val_triples, val_neg).item()
+
+            if val_loss < best_p1_loss:
+                best_p1_loss, best_p1_epoch = val_loss, epoch
+                best_p1_state = {k: v.detach().clone()
+                                 for k, v in model.state_dict().items()}
 
             scheduler.step(val_loss)
             current_lr = _lr_of(optimizer)
@@ -179,6 +190,10 @@ def train_kge_model(model, data: dict, hyperparams: dict,
             phase1_epochs = epoch
             if epoch >= min_epochs and current_lr < lr_min:
                 break
+
+        # restore the best-validation embeddings (not the last epoch's)
+        if best_p1_state is not None:
+            model.load_state_dict(best_p1_state)
 
         phase1_time = time.perf_counter() - t_phase1
 
@@ -202,8 +217,10 @@ def train_kge_model(model, data: dict, hyperparams: dict,
 
         best_val_loss, best_train_loss = float("inf"), float("inf")
         convergence_epoch, best_state, best_val_metrics = max_epochs, None, {}
+        phase2_epochs = 0
 
         for epoch in range(1, max_epochs + 1):
+            phase2_epochs = epoch
             mlp.train()
             optimizer2.zero_grad()
             out  = mlp(emb)
@@ -236,6 +253,10 @@ def train_kge_model(model, data: dict, hyperparams: dict,
 
         phase2_time = time.perf_counter() - t_phase2
 
+        # actual epochs of both phases -> correct time_per_epoch_s
+        epochs_run = phase1_epochs + phase2_epochs
+        prof.epochs_run = epochs_run
+
     if best_state is not None:
         mlp.load_state_dict(best_state)
 
@@ -249,9 +270,11 @@ def train_kge_model(model, data: dict, hyperparams: dict,
 
     if logger:
         logger.log("kge.phase_breakdown", {
-            "phase1_time_s":  round(phase1_time, 4),
-            "phase1_epochs":  phase1_epochs,
-            "phase2_time_s":  round(phase2_time, 4),
+            "phase1_time_s":     round(phase1_time, 4),
+            "phase1_epochs":     phase1_epochs,
+            "phase1_best_epoch": best_p1_epoch,
+            "phase2_time_s":     round(phase2_time, 4),
+            "phase2_epochs":     phase2_epochs,
         })
 
     # ── checkpoint (both parts) ────────────────────────────────────────────────
@@ -264,6 +287,10 @@ def train_kge_model(model, data: dict, hyperparams: dict,
         **prof.result,
         **test_metrics,
         "convergence_epoch": convergence_epoch,           # phase-2
+        "epochs_run":        epochs_run,                  # phase 1 + phase 2
+        "phase1_epochs":     phase1_epochs,               # not DB columns:
+        "phase1_best_epoch": best_p1_epoch,               # filtered out by
+        "phase2_epochs":     phase2_epochs,               # the allowlist
         "train_val_gap":     round(best_train_loss - best_val_loss, 6),
         "num_params":        num_params,
         "val_accuracy":      best_val_metrics.get("accuracy"),

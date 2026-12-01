@@ -47,6 +47,7 @@ TRAINING_METRIC_COLUMNS = {
     "weighted_f1",
     "roc_auc",
     "convergence_epoch",
+    "epochs_run",            # epochs actually trained (KGE: phase 1 + 2)
     "train_val_gap",
     "val_accuracy",
     "val_macro_f1",
@@ -57,6 +58,7 @@ TRAINING_METRIC_COLUMNS = {
     "avg_gpu_pct",
     "avg_power_w",
     "energy_wh",
+    "energy_method",         # "counter" | "sampled" | "unavailable" (profiler)
     "num_params",
     # search cost (aggregate over all trials incl. the winner)
     "search_total_energy_wh",
@@ -73,7 +75,10 @@ INFERENCE_METRIC_COLUMNS = {
     "peak_vram_mb",
     "avg_gpu_pct",
     "avg_power_w",
-    "energy_wh",
+    "energy_wh",             # whole measurement session
+    "energy_per_pass_wh",    # energy_wh / energy_passes (comparable across models)
+    "energy_passes",         # passes in the energy window (>= INFERENCE_RUNS)
+    "energy_method",         # "counter" | "sampled" | "unavailable" (profiler)
     "wall_time_s",
 }
 
@@ -146,6 +151,7 @@ CREATE TABLE IF NOT EXISTS training (
     weighted_f1         DOUBLE PRECISION,
     roc_auc             DOUBLE PRECISION,
     convergence_epoch   INTEGER,
+    epochs_run          INTEGER,
     train_val_gap       DOUBLE PRECISION,
     val_accuracy        DOUBLE PRECISION,
     val_macro_f1        DOUBLE PRECISION,
@@ -157,6 +163,7 @@ CREATE TABLE IF NOT EXISTS training (
     avg_gpu_pct         DOUBLE PRECISION,
     avg_power_w         DOUBLE PRECISION,
     energy_wh           DOUBLE PRECISION,
+    energy_method       TEXT,
     num_params          BIGINT,
 
     -- search cost (aggregate across ALL trials of the search, incl. winner)
@@ -180,7 +187,8 @@ CREATE TABLE IF NOT EXISTS inference (
                         CHECK (status IN ('pending', 'running', 'completed', 'failed')),
     error_message   TEXT,
 
-    -- inference metrics (aggregate over INFERENCE_RUNS passes)
+    -- inference metrics: latency from INFERENCE_RUNS timed passes,
+    -- energy from a session of >= INFERENCE_MIN_DURATION_S
     throughput_nodes_per_s  DOUBLE PRECISION,
     latency_p50_ms          DOUBLE PRECISION,
     latency_p95_ms          DOUBLE PRECISION,
@@ -192,12 +200,23 @@ CREATE TABLE IF NOT EXISTS inference (
     avg_gpu_pct         DOUBLE PRECISION,
     avg_power_w         DOUBLE PRECISION,
     energy_wh           DOUBLE PRECISION,
+    energy_per_pass_wh  DOUBLE PRECISION,
+    energy_passes       INTEGER,
+    energy_method       TEXT,
     wall_time_s         DOUBLE PRECISION,
 
     -- timestamps
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- migrations: columns added after the tables were first created
+-- (no-ops on a fresh database; run automatically by create_schema / sync.py)
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS energy_method      TEXT;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS epochs_run         INTEGER;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS energy_per_pass_wh DOUBLE PRECISION;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS energy_passes      INTEGER;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS energy_method      TEXT;
 
 -- auto-update updated_at on every row change
 CREATE OR REPLACE FUNCTION update_updated_at()
