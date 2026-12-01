@@ -79,20 +79,26 @@ ok "datasets cached in $DATA_ROOT/data"
 
 # ── 5. GPU smoke job ───────────────────────────────────────────────────────────
 step "5/6  GPU smoke job (waiting for it to run and finish)"
-if sbatch --wait slurm/smoke.slurm; then
-    SMOKE_OK=1
-else
-    SMOKE_OK=0
-fi
-LOG=$(ls -t slurm_logs/smoke_*.out 2>/dev/null | head -1 || true)
+# submit first, so a rejected submission is told apart from a failed job
+JOB_ID=$(sbatch --parsable slurm/smoke.slurm) \
+    || fail "sbatch rejected the smoke job (check partition/qos/account in slurm/smoke.slurm)"
+JOB_ID=${JOB_ID%%;*}                               # strip ';cluster' if present
+LOG="slurm_logs/smoke_${JOB_ID}.out"
+ok "submitted as job $JOB_ID (log: $LOG)"
+
+while squeue -h -j "$JOB_ID" 2>/dev/null | grep -q .; do
+    sleep 30
+done
+STATE=$(sacct -j "$JOB_ID" -X -n -o State 2>/dev/null | head -1 | tr -d ' ')
 
 # ── 6. report ──────────────────────────────────────────────────────────────────
 step "6/6  Result"
-[ -n "$LOG" ] && tail -n 20 "$LOG"
+[ -f "$LOG" ] && tail -n 25 "$LOG"
 echo
-if [ "$SMOKE_OK" == "1" ]; then
-    echo "  Cluster is READY. Submit the experiment jobs with sbatch."
+if [ "$STATE" == "COMPLETED" ]; then
+    echo "  Cluster is READY (job $JOB_ID). Submit the experiment jobs with sbatch."
 else
-    echo "  Smoke job FAILED — see ${LOG:-slurm_logs/}. Do not start the campaign yet."
+    echo "  Smoke job $JOB_ID ended with state '${STATE:-unknown}' — see $LOG."
+    echo "  Do not start the campaign yet."
     exit 1
 fi

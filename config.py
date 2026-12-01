@@ -131,6 +131,24 @@ LR_MIN            = 1e-6               # training stops when LR decays below thi
 INFERENCE_RUNS = 1000                  # forward passes per trained model
 INFERENCE_MIN_DURATION_S = 60            # minimum length of the energy window (s)
 
+# ablation campaign (read by slurm/make_cells.py)
+# Tier 1: every ablation below, all models, all datasets, all seeds, with the
+#         best clean config (strategy "reuse"). Feature ablations are skipped
+#         for KGE models: they never see node features, so the run would be
+#         identical to the clean one.
+ABLATION_EDGE_PAIRS = {                # remove_edge_type, one relation at a time
+    "dblp": ["author-paper", "paper-term", "paper-conference"],
+    "acm":  ["paper-paper", "paper-author", "paper-subject", "paper-term"],
+    "imdb": ["movie-director", "movie-actor", "movie-keyword"],
+}
+ABLATION_STRUCTURE_LEVELS = ["sparsify:0.25", "sparsify:0.5"]
+ABLATION_FEATURE_LEVELS   = ["feature_noise:0.1", "feature_noise:0.5",
+                             "feature_zero:0.3"]
+# Tier 2: re-tuned ablation — full search on the ablated graph, all models
+TIER2_DATASET  = "dblp"
+TIER2_ABLATION = "sparsify:0.5"
+TIER2_STRATEGY = "bayesian"
+
 # smoke-test mode (set by slurm/smoke.slurm): tiny budgets that only prove
 # the cluster path works end to end — never used for thesis results
 if os.getenv("THESIS_SMOKE") == "1":

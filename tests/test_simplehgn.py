@@ -163,3 +163,35 @@ def test_edge_type_with_zero_edges():
     out = model(d)
     assert out.shape == (COUNTS[TARGET], N_CLASSES)
     assert torch.isfinite(out).all()
+
+# ── HGB reference details (fix 11) ─────────────────────────────────────────────
+
+def test_first_layer_has_no_residual():
+    for n in (1, 2, 3):
+        model = make_model(num_layers=n)
+        assert model.convs[0].res is None
+        assert all(c.res is not None for c in model.convs[1:])
+
+
+def test_returned_attention_is_detached():
+    model = make_model()
+    model.train()
+    d = het_data()
+    x = torch.cat([model.in_proj[nt](d["x_dict"][nt]) for nt in model.node_types])
+    ei, et, _ = model._flatten(d["x_dict"], d["edge_index_dict"])
+    _, alpha = model.convs[0](x, ei, et)
+    assert not alpha.requires_grad
+
+
+def test_dropout_applied_before_attention_mix():
+    """With dropout=1 every current attention weight is dropped. Dropout
+    before the mix leaves beta * prev; dropout after the mix would give 0."""
+    conv = SimpleHGNConv(8, 4, num_edge_types=2, heads=2, dropout=1.0,
+                         beta=0.5)
+    conv.train()
+    x  = torch.randn(5, 8)
+    ei = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]])
+    et = torch.zeros(4, dtype=torch.long)
+    prev = torch.rand(4, 2)
+    _, alpha = conv(x, ei, et, prev_alpha=prev)
+    assert torch.allclose(alpha, 0.5 * prev)

@@ -7,7 +7,7 @@ Commands:
     inference  run the profiled inference session on a completed training run,
                addressed either by the four cell flags or --run-id
     run        train, then immediately inference on the new run
-    status     show the experiment matrix state from the DB
+    status     show the experiment matrix state from the DB (clean runs)
 
 Examples:
     python main.py train     --model gcn --dataset dblp --strategy grid --seed 42
@@ -51,9 +51,10 @@ def _cell_str(args) -> str:
 
 
 # ── commands ───────────────────────────────────────────────────────────────────
-def cmd_train(args) -> int:
+def _train(args) -> tuple[int, str | None]:
+    """Run the search for one cell. Returns (exit code, run_id or None)."""
     if not _check_model_implemented(args.model):
-        return 2
+        return 2, None
 
     from training.search import run_search
     abl = f" ablation={args.ablation}" if args.ablation else ""
@@ -63,10 +64,10 @@ def cmd_train(args) -> int:
                             args.seed, ablation=args.ablation)
     except KeyboardInterrupt:
         print("\nInterrupted.")
-        return 1
+        return 1, None
     except Exception as e:
         print(f"\nTraining failed: {e}")
-        return 1
+        return 1, None
 
     row = db.get_training_run(run_id)
     print(f"\nCompleted: run_id={run_id}")
@@ -74,7 +75,12 @@ def cmd_train(args) -> int:
     print(f"  winning config: {row['hyperparams']}")
     print(f"  search: {row['search_n_trials']} trials, "
           f"{row['search_total_energy_wh']} Wh, {row['search_total_time_s']} s")
-    return 0
+    return 0, run_id
+
+
+def cmd_train(args) -> int:
+    rc, _ = _train(args)
+    return rc
 
 
 def _resolve_training_run(args) -> str | None:
@@ -148,17 +154,13 @@ def cmd_inference(args) -> int:
 
 
 def cmd_run(args) -> int:
-    rc = cmd_train(args)
+    rc, run_id = _train(args)
     if rc != 0:
         return rc
-    # inference on the row train just created: it is the single newest
-    # completed row for this cell, so resolve by recency-safe direct query
-    rows = db.query_training_runs(
-        model=args.model, dataset=args.dataset,
-        search_strategy=args.strategy, seed=args.seed,
-        status="completed",
-    )
-    args.run_id = str(rows[0]["run_id"])   # query orders by created_at DESC
+    # inference on exactly the row this search created. Never look it up by
+    # cell: parallel jobs share the results folder, and a lookup could pick
+    # another job's run (e.g. the ablated run of the same cell).
+    args.run_id = run_id
     return cmd_inference(args)
 
 
@@ -180,9 +182,11 @@ def cmd_status(args) -> int:
             for strategy in config.SEARCH_STRATEGIES:
                 cells = []
                 for seed in config.SEEDS:
-                    rows = db.query_training_runs(
-                        model=model, dataset=dataset,
-                        search_strategy=strategy, seed=seed)
+                    # clean runs only: ablated runs share the cell flags
+                    rows = [r for r in db.query_training_runs(
+                                model=model, dataset=dataset,
+                                search_strategy=strategy, seed=seed)
+                            if r["ablation"] is None]
                     if not rows:
                         cells.append("-")
                         continue

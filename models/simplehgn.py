@@ -17,7 +17,13 @@ into one node set + typed edges, with self-loops as an extra edge type
 (as in the official HGB implementation).
 
 Reference implementation used for checking: github.com/THUDM/HGB (NC/benchmark).
-Defaults follow it: edge_dim=64, negative_slope=0.05, beta=0.05.
+Defaults follow it: edge_dim=64, negative_slope=0.05, beta=0.05. Three
+details also match it exactly:
+    - attention dropout is applied BEFORE the residual mix with the
+      previous layer's attention
+    - the attention handed to the next layer is detached (no gradient
+      flows back through the attention residual)
+    - the first layer has no node residual (hidden and output layers do)
 """
 
 import torch
@@ -37,7 +43,8 @@ class SimpleHGNConv(nn.Module):
 
     def __init__(self, in_dim: int, out_dim: int, num_edge_types: int,
                  edge_dim: int = 64, heads: int = 4, dropout: float = 0.5,
-                 negative_slope: float = 0.05, beta: float = 0.05):
+                 negative_slope: float = 0.05, beta: float = 0.05,
+                 residual: bool = True):
         super().__init__()
         self.heads, self.out_dim = heads, out_dim
         self.dropout, self.negative_slope, self.beta = dropout, negative_slope, beta
@@ -50,9 +57,14 @@ class SimpleHGNConv(nn.Module):
         self.att_edge  = nn.Parameter(torch.empty(1, heads, edge_dim))
         self.edge_dim  = edge_dim
 
-        # node residual: identity if shapes match, else a projection
-        self.res = (nn.Identity() if in_dim == heads * out_dim
-                    else nn.Linear(in_dim, heads * out_dim, bias=False))
+        # node residual: identity if shapes match, else a projection;
+        # None for the first layer (as in the HGB reference)
+        if not residual:
+            self.res = None
+        elif in_dim == heads * out_dim:
+            self.res = nn.Identity()
+        else:
+            self.res = nn.Linear(in_dim, heads * out_dim, bias=False)
         self.reset_parameters()
 
     def reset_parameters(self):
@@ -65,7 +77,9 @@ class SimpleHGNConv(nn.Module):
             nn.init.xavier_normal_(p, gain=1.414)
 
     def forward(self, x, edge_index, edge_type, prev_alpha=None):
-        """x [N, in_dim] -> (out [N, heads, out_dim], alpha [E, heads])."""
+        """x [N, in_dim] -> (out [N, heads, out_dim], alpha [E, heads]).
+        The returned alpha is detached: it only feeds the next layer's
+        attention residual."""
         N, H, C = x.size(0), self.heads, self.out_dim
         src, dst = edge_index
 
@@ -80,22 +94,23 @@ class SimpleHGNConv(nn.Module):
         alpha  = a_src[src] + a_dst[dst] + a_edge[edge_type]
         alpha  = F.leaky_relu(alpha, self.negative_slope)
         alpha  = softmax(alpha, dst, num_nodes=N)        # normalise per target
-
-        # attention residual across layers. If the previous layer had a
-        # different head count (hidden layers -> single-head output layer),
-        # average its heads first so the shapes match.
-        if prev_alpha is not None:
-            if prev_alpha.size(1) != alpha.size(1):
-                prev_alpha = prev_alpha.mean(dim=1, keepdim=True)
-            alpha = (1 - self.beta) * alpha + self.beta * prev_alpha
-
         a = F.dropout(alpha, p=self.dropout, training=self.training)
+
+        # attention residual across layers (after dropout, as in HGB). If the
+        # previous layer had a different head count (hidden layers ->
+        # single-head output layer), average its heads first.
+        if prev_alpha is not None:
+            if prev_alpha.size(1) != a.size(1):
+                prev_alpha = prev_alpha.mean(dim=1, keepdim=True)
+            a = (1 - self.beta) * a + self.beta * prev_alpha
+
         out = torch.zeros_like(h)
         out.index_add_(0, dst, h[src] * a.unsqueeze(-1))  # weighted sum
 
-        # node residual
-        out = out + self.res(x).view(N, H, C)
-        return out, alpha
+        # node residual (not on the first layer)
+        if self.res is not None:
+            out = out + self.res(x).view(N, H, C)
+        return out, a.detach()
 
 
 class SimpleHGN(nn.Module):
@@ -116,16 +131,18 @@ class SimpleHGN(nn.Module):
 
         # num_layers counts ALL attention layers incl. the output layer
         # (same convention as GAT/HGT); hidden layers concat heads, the
-        # output layer uses a single head
+        # output layer uses a single head. Only the first layer has no
+        # node residual (HGB reference).
         self.convs = nn.ModuleList()
         in_dim = hidden_dim
-        for _ in range(num_layers - 1):
+        for i in range(num_layers - 1):
             self.convs.append(SimpleHGNConv(in_dim, hidden_dim,
                                             self.num_edge_types, edge_dim,
-                                            heads, dropout))
+                                            heads, dropout, residual=(i > 0)))
             in_dim = hidden_dim * heads
         self.convs.append(SimpleHGNConv(in_dim, out_dim, self.num_edge_types,
-                                        edge_dim, heads=1, dropout=dropout))
+                                        edge_dim, heads=1, dropout=dropout,
+                                        residual=(num_layers > 1)))
 
     def _flatten(self, x_dict, edge_index_dict):
         """Per-type dicts -> one node set + global edge_index + edge_type,

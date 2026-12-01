@@ -1,9 +1,18 @@
 #!/bin/bash
 # slurm/smoke.slurm — GPU smoke test, submitted by setup_vsc.sh.
 #
-# Runs one tiny cell per model family (homogeneous, relational, hetero, KGE)
-# through the real CLI on an A40, then checks every result file. Writes to
-# $DATA_ROOT/smoke so nothing mixes with the real experiment results.
+# Runs every code path the campaign uses once, with tiny budgets
+# (THESIS_SMOKE=1), through the real CLI on an A40, then checks the result
+# files and logs. Writes to $DATA_ROOT/smoke so nothing mixes with the real
+# experiment results. Not a source of thesis results.
+#
+# Cells (all DBLP, seed 42):
+#   gcn random, rgcn random, hgt random, simplehgn random, transe random
+#                                    -> every model family incl. custom Simple-HGN
+#   gcn bayesian                     -> Optuna path
+#   gcn reuse --ablation sparsify:0.5 -> Tier-1 path (clean-winner lookup via
+#                                       the files backend, ablation re-applied
+#                                       at inference)
 #
 #SBATCH --job-name=thesis-smoke
 #SBATCH --partition=zen2_0256_a40x2
@@ -25,35 +34,115 @@ RUN="apptainer exec --nv thesis.sif"
 
 echo "== GPU =="
 $RUN python -c "import torch; print('cuda:', torch.cuda.is_available(), '|', torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-')"
-$RUN nvidia-smi --query-gpu=name,power.draw --format=csv,noheader
+$RUN nvidia-smi --query-gpu=name,uuid,power.draw --format=csv,noheader
 
-for MODEL in gcn rgcn hgt transe; do
-    echo; echo "== $MODEL =="
-    $RUN python main.py run --model $MODEL --dataset dblp --strategy random --seed 42
+FAILED=()
+cell() {   # cell <label> <main.py run args...>
+    local label=$1; shift
+    echo; echo "== $label =="
+    if ! $RUN python main.py run "$@"; then
+        FAILED+=("$label")
+        echo "  -> command failed"
+    fi
+}
+
+for MODEL in gcn rgcn hgt simplehgn transe; do
+    cell "$MODEL random" --model $MODEL --dataset dblp --strategy random --seed 42
 done
+cell "gcn bayesian" --model gcn --dataset dblp --strategy bayesian --seed 42
+# after the clean gcn runs: reuse borrows their best config
+cell "gcn reuse sparsify:0.5" --model gcn --dataset dblp --strategy reuse \
+     --seed 42 --ablation sparsify:0.5
 
 echo; echo "== CHECK =="
 $RUN python - << 'PY'
-import sys
+import json, sys
+from pathlib import Path
+import config
 import db
 
-expected = ["gcn", "rgcn", "hgt", "transe"]
-all_ok = True
-for model in expected:
-    rows = db.query_training_runs(model=model, status="completed")
+SPARSIFY = {"type": "sparsify", "arg": "0.5"}
+CELLS = [  # (label, model, strategy, ablation)
+    ("gcn random",             "gcn",       "random",   None),
+    ("rgcn random",            "rgcn",      "random",   None),
+    ("hgt random",             "hgt",       "random",   None),
+    ("simplehgn random",       "simplehgn", "random",   None),
+    ("transe random",          "transe",    "random",   None),
+    ("gcn bayesian",           "gcn",       "bayesian", None),
+    ("gcn reuse sparsify:0.5", "gcn",       "reuse",    SPARSIFY),
+]
+
+
+def gpu_selected_by(model, inference_id):
+    """From the inference.completed log event (not a DB column)."""
+    d = Path(config.LOG_DIR) / model / "dblp" / str(inference_id)
+    for p in d.glob("*_inference_completed.json"):
+        with open(p, encoding="utf-8") as f:
+            return json.load(f).get("gpu_selected_by")   # payload is flat
+    return None
+
+
+def check(label, model, strategy, ablation):
+    rows = [r for r in db.query_training_runs(model=model, dataset="dblp",
+                                              search_strategy=strategy,
+                                              status="completed")
+            if r["ablation"] == ablation]
     if not rows:
-        print(f"  FAIL {model:<7} no completed training run"); all_ok = False; continue
-    t = rows[0]
-    inf = db.query_inference_runs(training_run_id=t["run_id"], status="completed")
-    problems = []
-    if not (t["energy_wh"] or 0) > 0:     problems.append("training energy is 0")
-    if not (t["peak_vram_mb"] or 0) > 0:  problems.append("VRAM not recorded")
-    if not inf:                           problems.append("no completed inference")
-    elif not (inf[0]["energy_wh"] or 0) > 0: problems.append("inference energy is 0")
-    if problems:
-        print(f"  FAIL {model:<7} " + "; ".join(problems)); all_ok = False
+        return ["no completed training run"], None
+    t, p = rows[0], []
+
+    # training
+    if not (t["energy_wh"] or 0) > 0:          p.append("training energy is 0")
+    if t.get("energy_method") != "counter":    p.append(f"training energy_method={t.get('energy_method')} (want counter)")
+    if not (t["peak_vram_mb"] or 0) > 0:       p.append("VRAM not recorded")
+    if not (t.get("epochs_run") or 0) > 0:     p.append("epochs_run missing")
+
+    # inference
+    inf = db.query_inference_runs(training_run_id=str(t["run_id"]), status="completed")
+    if not inf:
+        p.append("no completed inference")
     else:
-        print(f"  OK   {model:<7} acc={t['accuracy']:.3f}  energy={t['energy_wh']:.4f} Wh  "
-              f"vram={t['peak_vram_mb']:.0f} MB  inference p50={inf[0]['latency_p50_ms']:.2f} ms")
+        i = inf[0]
+        if not (i["energy_wh"] or 0) > 0:          p.append("inference energy is 0")
+        if i.get("energy_method") != "counter":    p.append(f"inference energy_method={i.get('energy_method')} (want counter)")
+        if not (i.get("energy_per_pass_wh") or 0) > 0: p.append("energy_per_pass_wh missing")
+        sel = gpu_selected_by(model, i["inference_id"])
+        if sel != "uuid":                          p.append(f"GPU selected by {sel} (want uuid)")
+
+    # path-specific
+    if strategy == "reuse":
+        clean = [r for r in db.query_training_runs(model=model, dataset="dblp",
+                                                   status="completed")
+                 if r["ablation"] is None and r.get("val_macro_f1") is not None]
+        best = max(clean, key=lambda r: r["val_macro_f1"]) if clean else None
+        if best is None or t["hyperparams"] != best["hyperparams"]:
+            p.append("reuse did not borrow the best clean config")
+        if t["search_n_trials"] != 1:
+            p.append(f"reuse trained {t['search_n_trials']} configs (want 1)")
+    return p, (t, inf[0] if inf else None)
+
+
+all_ok = True
+for label, model, strategy, ablation in CELLS:
+    problems, rows = check(label, model, strategy, ablation)
+    if problems:
+        all_ok = False
+        print(f"  FAIL {label:<24} " + "; ".join(problems))
+    else:
+        t, i = rows
+        print(f"  OK   {label:<24} acc={t['accuracy']:.3f}  "
+              f"train={t['energy_wh']:.4f} Wh  vram={t['peak_vram_mb']:.0f} MB  "
+              f"p50={i['latency_p50_ms']:.2f} ms  per_pass={i['energy_per_pass_wh']:.2e} Wh")
 sys.exit(0 if all_ok else 1)
 PY
+CHECK_RC=$?
+
+echo
+if [ ${#FAILED[@]} -gt 0 ]; then
+    echo "Commands that failed: ${FAILED[*]}"
+fi
+if [ $CHECK_RC -ne 0 ] || [ ${#FAILED[@]} -gt 0 ]; then
+    echo "SMOKE FAILED"
+    exit 1
+fi
+echo "SMOKE PASSED"
