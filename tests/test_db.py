@@ -6,6 +6,10 @@ Covers both the training and inference tables. Each test cleans up the
 rows it creates (deleting a training row cascades to its inference rows).
 """
 
+import pytest
+
+pytestmark = pytest.mark.postgres   # whole file needs Postgres
+
 import uuid
 
 import pytest

@@ -56,6 +56,7 @@ def cleanup():
             p.unlink()
 
 
+@pytest.mark.postgres
 def test_grid_search_completes(cleanup):
     run_id = run_search("gcn", "dblp", "grid", seed=42)
     cleanup.append(run_id)
@@ -67,6 +68,7 @@ def test_grid_search_completes(cleanup):
     assert row["seed"] == 42
 
 
+@pytest.mark.postgres
 def test_grid_winner_has_metrics_and_config(cleanup):
     run_id = run_search("gcn", "dblp", "grid", seed=42)
     cleanup.append(run_id)
@@ -81,6 +83,7 @@ def test_grid_winner_has_metrics_and_config(cleanup):
     assert row["num_params"] is not None
 
 
+@pytest.mark.postgres
 def test_grid_search_cost_aggregated(cleanup):
     run_id = run_search("gcn", "dblp", "grid", seed=42)
     cleanup.append(run_id)
@@ -92,6 +95,7 @@ def test_grid_search_cost_aggregated(cleanup):
     assert row["search_total_time_s"] >= row["wall_time_s"]
 
 
+@pytest.mark.postgres
 def test_winner_checkpoint_only(cleanup):
     run_id = run_search("gcn", "dblp", "grid", seed=42)
     cleanup.append(run_id)
@@ -102,6 +106,7 @@ def test_winner_checkpoint_only(cleanup):
     assert list(ckpt_dir.glob(f"{run_id}_trial_*.pt")) == []
 
 
+@pytest.mark.postgres
 def test_random_search_respects_trial_count(cleanup):
     run_id = run_search("gcn", "dblp", "random", seed=42)
     cleanup.append(run_id)
@@ -111,6 +116,7 @@ def test_random_search_respects_trial_count(cleanup):
     assert row["search_n_trials"] == 3          # patched RANDOM_SEARCH_TRIALS
 
 
+@pytest.mark.postgres
 def test_random_search_seeded_reproducible(cleanup):
     """Same seed => same winning config."""
     run_a = run_search("gcn", "dblp", "random", seed=123)
@@ -123,6 +129,7 @@ def test_random_search_seeded_reproducible(cleanup):
     assert hp_a == hp_b
 
 
+@pytest.mark.postgres
 def test_bayesian_search_completes(cleanup):
     run_id = run_search("gcn", "dblp", "bayesian", seed=42)
     cleanup.append(run_id)
@@ -139,6 +146,7 @@ def test_unknown_strategy_raises():
         run_search("gcn", "dblp", "quantum", seed=42)
 
 
+@pytest.mark.postgres
 def test_unknown_model_marks_run_failed(cleanup):
     """A model with no family raises at search level; row marked failed."""
     with pytest.raises(ValueError, match="Unknown model family"):
@@ -152,6 +160,7 @@ def test_unknown_model_marks_run_failed(cleanup):
     assert failed["error_message"] is not None
 
 
+@pytest.mark.postgres
 def test_reuse_borrows_best_clean_config(cleanup):
     """reuse must copy the best-val clean winner's hyperparams, run one
     training, and store the ablation spec."""

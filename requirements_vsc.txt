@@ -18,3 +18,5 @@ python-dotenv==1.0.1
 
 # energy measurement (NVML bindings — imported as `pynvml`)
 nvidia-ml-py>=12.535,<13
+# tests (setup.slurm runs them on the cluster, incl. the Linux-only ones)
+pytest==8.3.3

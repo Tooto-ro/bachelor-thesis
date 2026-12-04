@@ -6,6 +6,10 @@ Requires a running PostgreSQL. Cleans up the rows it creates.
 
 import pytest
 
+pytestmark = pytest.mark.postgres   # whole file needs Postgres
+
+import pytest
+
 import config
 import db
 from sync import sync
