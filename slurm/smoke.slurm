@@ -13,6 +13,8 @@
 #   gcn reuse --ablation sparsify:0.5 -> Tier-1 path (clean-winner lookup via
 #                                       the files backend, ablation re-applied
 #                                       at inference)
+#   gcn reuse --device cpu           -> CPU comparison path (GPU not used,
+#                                       CPU energy via RAPL)
 #
 #SBATCH --job-name=thesis-smoke
 #SBATCH --partition=zen2_0256_a40x2
@@ -53,6 +55,8 @@ cell "gcn bayesian" --model gcn --dataset dblp --strategy bayesian --seed 42
 # after the clean gcn runs: reuse borrows their best config
 cell "gcn reuse sparsify:0.5" --model gcn --dataset dblp --strategy reuse \
      --seed 42 --ablation sparsify:0.5
+cell "gcn reuse cpu" --model gcn --dataset dblp --strategy reuse \
+     --seed 42 --device cpu
 
 echo; echo "== CHECK =="
 $RUN python - << 'PY'
@@ -62,14 +66,15 @@ import config
 import db
 
 SPARSIFY = {"type": "sparsify", "arg": "0.5"}
-CELLS = [  # (label, model, strategy, ablation)
-    ("gcn random",             "gcn",       "random",   None),
-    ("rgcn random",            "rgcn",      "random",   None),
-    ("hgt random",             "hgt",       "random",   None),
-    ("simplehgn random",       "simplehgn", "random",   None),
-    ("transe random",          "transe",    "random",   None),
-    ("gcn bayesian",           "gcn",       "bayesian", None),
-    ("gcn reuse sparsify:0.5", "gcn",       "reuse",    SPARSIFY),
+CELLS = [  # (label, model, strategy, ablation, device)
+    ("gcn random",             "gcn",       "random",   None,     "cuda"),
+    ("rgcn random",            "rgcn",      "random",   None,     "cuda"),
+    ("hgt random",             "hgt",       "random",   None,     "cuda"),
+    ("simplehgn random",       "simplehgn", "random",   None,     "cuda"),
+    ("transe random",          "transe",    "random",   None,     "cuda"),
+    ("gcn bayesian",           "gcn",       "bayesian", None,     "cuda"),
+    ("gcn reuse sparsify:0.5", "gcn",       "reuse",    SPARSIFY, "cuda"),
+    ("gcn reuse cpu",          "gcn",       "reuse",    None,     "cpu"),
 ]
 
 
@@ -82,19 +87,25 @@ def gpu_selected_by(model, inference_id):
     return None
 
 
-def check(label, model, strategy, ablation):
+def check(label, model, strategy, ablation, device):
     rows = [r for r in db.query_training_runs(model=model, dataset="dblp",
                                               search_strategy=strategy,
                                               status="completed")
-            if r["ablation"] == ablation]
+            if r["ablation"] == ablation and r.get("device") == device]
     if not rows:
         return ["no completed training run"], None
     t, p = rows[0], []
+    gpu = device == "cuda"
 
     # training
-    if not (t["energy_wh"] or 0) > 0:          p.append("training energy is 0")
-    if t.get("energy_method") != "counter":    p.append(f"training energy_method={t.get('energy_method')} (want counter)")
-    if not (t["peak_vram_mb"] or 0) > 0:       p.append("VRAM not recorded")
+    if gpu:
+        if not (t["energy_wh"] or 0) > 0:      p.append("training energy is 0")
+        if t.get("energy_method") != "counter":p.append(f"training energy_method={t.get('energy_method')} (want counter)")
+        if not (t["peak_vram_mb"] or 0) > 0:   p.append("VRAM not recorded")
+    elif t.get("energy_method") != "not_used": p.append("CPU run measured the GPU")
+    if t.get("cpu_energy_method") != "rapl":   p.append(f"cpu_energy_method={t.get('cpu_energy_method')} (want rapl)")
+    if not (t.get("cpu_energy_wh") or 0) > 0:  p.append("CPU energy is 0")
+    if not (t.get("peak_ram_mb") or 0) > 0:    p.append("RAM not recorded")
     if not (t.get("epochs_run") or 0) > 0:     p.append("epochs_run missing")
 
     # inference
@@ -103,17 +114,21 @@ def check(label, model, strategy, ablation):
         p.append("no completed inference")
     else:
         i = inf[0]
-        if not (i["energy_wh"] or 0) > 0:          p.append("inference energy is 0")
-        if i.get("energy_method") != "counter":    p.append(f"inference energy_method={i.get('energy_method')} (want counter)")
-        if not (i.get("energy_per_pass_wh") or 0) > 0: p.append("energy_per_pass_wh missing")
-        sel = gpu_selected_by(model, i["inference_id"])
-        if sel != "uuid":                          p.append(f"GPU selected by {sel} (want uuid)")
+        if i.get("device") != device:              p.append(f"inference ran on {i.get('device')} (want {device})")
+        if i.get("cpu_energy_method") != "rapl":   p.append("inference CPU energy missing")
+        if gpu:
+            if not (i["energy_wh"] or 0) > 0:          p.append("inference energy is 0")
+            if i.get("energy_method") != "counter":    p.append(f"inference energy_method={i.get('energy_method')} (want counter)")
+            if not (i.get("energy_per_pass_wh") or 0) > 0: p.append("energy_per_pass_wh missing")
+            sel = gpu_selected_by(model, i["inference_id"])
+            if sel != "uuid":                          p.append(f"GPU selected by {sel} (want uuid)")
 
     # path-specific
     if strategy == "reuse":
         clean = [r for r in db.query_training_runs(model=model, dataset="dblp",
                                                    status="completed")
-                 if r["ablation"] is None and r.get("val_macro_f1") is not None]
+                 if r["ablation"] is None and r.get("val_macro_f1") is not None
+                 and r["search_strategy"] != "reuse" and r.get("device") != "cpu"]
         best = max(clean, key=lambda r: r["val_macro_f1"]) if clean else None
         if best is None or t["hyperparams"] != best["hyperparams"]:
             p.append("reuse did not borrow the best clean config")
@@ -123,16 +138,18 @@ def check(label, model, strategy, ablation):
 
 
 all_ok = True
-for label, model, strategy, ablation in CELLS:
-    problems, rows = check(label, model, strategy, ablation)
+for label, model, strategy, ablation, device in CELLS:
+    problems, rows = check(label, model, strategy, ablation, device)
     if problems:
         all_ok = False
         print(f"  FAIL {label:<24} " + "; ".join(problems))
     else:
         t, i = rows
+        f = lambda v, fmt: "-" if v is None else format(v, fmt)
         print(f"  OK   {label:<24} acc={t['accuracy']:.3f}  "
-              f"train={t['energy_wh']:.4f} Wh  vram={t['peak_vram_mb']:.0f} MB  "
-              f"p50={i['latency_p50_ms']:.2f} ms  per_pass={i['energy_per_pass_wh']:.2e} Wh")
+              f"gpu={f(t['energy_wh'], '.4f')} Wh  cpu={f(t['cpu_energy_wh'], '.4f')} Wh  "
+              f"vram={f(t['peak_vram_mb'], '.0f')} MB  ram={f(t['peak_ram_mb'], '.0f')} MB  "
+              f"p50={i['latency_p50_ms']:.2f} ms")
 sys.exit(0 if all_ok else 1)
 PY
 CHECK_RC=$?

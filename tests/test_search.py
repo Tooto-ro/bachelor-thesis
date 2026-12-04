@@ -169,6 +169,8 @@ def test_reuse_borrows_best_clean_config(cleanup):
     clean_rows = [r for r in db.query_training_runs(
                       model="gcn", dataset="dblp", status="completed")
                   if r["ablation"] is None
+                  and r["search_strategy"] in config.SEARCH_STRATEGIES
+                  and r.get("device") != "cpu"
                   and r.get("val_macro_f1") is not None]
     best = max(clean_rows, key=lambda r: r["val_macro_f1"])
     assert reused_row["hyperparams"] == best["hyperparams"]
@@ -298,3 +300,21 @@ def test_bayesian_repeats_are_not_retrained(fake_training, monkeypatch):
     row = db.get_training_run(run_id)
     assert row["search_n_trials"] == len(keys)
     assert row["status"] == "completed"
+
+# ── reuse only borrows from GPU search winners ─────────────────────────────────
+
+def test_best_clean_config_ignores_cpu_and_reuse_rows(monkeypatch):
+    """A CPU retrain (clean, strategy reuse) with a higher val score must never
+    become the config that Tier 1 / the CPU runs borrow."""
+    rows = [
+        {"ablation": None, "search_strategy": "grid", "device": "cuda",
+         "hyperparams": {"lr": 1e-3}, "val_macro_f1": 0.80},
+        {"ablation": None, "search_strategy": "reuse", "device": "cpu",
+         "hyperparams": {"lr": 9.9}, "val_macro_f1": 0.99},
+        {"ablation": None, "search_strategy": "reuse", "device": "cuda",
+         "hyperparams": {"lr": 8.8}, "val_macro_f1": 0.98},
+        {"ablation": None, "search_strategy": "bayesian",      # pre-device row
+         "hyperparams": {"lr": 1e-4}, "val_macro_f1": 0.85},
+    ]
+    monkeypatch.setattr(db, "query_training_runs", lambda **k: rows)
+    assert search._best_clean_config("gcn", "dblp") == {"lr": 1e-4}

@@ -14,6 +14,7 @@ Examples:
     python main.py inference --model gcn --dataset dblp --strategy grid --seed 42
     python main.py inference --run-id c066da18-0f29-42c7-b000-c80d45d1bcbe
     python main.py run       --model gcn --dataset dblp --strategy bayesian --seed 123
+    python main.py run       --model gcn --dataset dblp --strategy reuse --seed 42 --device cpu
     python main.py status
     python main.py status    --dataset dblp
 
@@ -21,6 +22,8 @@ Notes:
     - train always trains: re-running a cell creates a second row (by design).
       inference errors on ambiguous cells and lists run_ids to pick from.
     - unimplemented models exit cleanly with a message (exit code 2).
+    - --device auto|cuda|cpu picks the device per command (default auto =
+      GPU if available). The device is stored with every run.
     - exit codes: 0 ok, 1 failure during execution, 2 invalid request.
 """
 
@@ -29,6 +32,7 @@ import argparse
 
 import config
 import db
+from device import DEVICE_CHOICES
 
 
 # ── helpers ────────────────────────────────────────────────────────────────────
@@ -61,7 +65,8 @@ def _train(args) -> tuple[int, str | None]:
     print(f"TRAIN {_cell_str(args)}{abl}")
     try:
         run_id = run_search(args.model, args.dataset, args.strategy,
-                            args.seed, ablation=args.ablation)
+                            args.seed, ablation=args.ablation,
+                            device=args.device)
     except KeyboardInterrupt:
         print("\nInterrupted.")
         return 1, None
@@ -137,7 +142,9 @@ def cmd_inference(args) -> int:
     from evaluation.inference import run_inference
     print(f"INFERENCE on training run {run_id}")
     try:
-        inference_id = run_inference(run_id)
+        # --device auto = the device the model was trained on
+        inference_id = run_inference(
+            run_id, device=None if args.device == "auto" else args.device)
     except KeyboardInterrupt:
         print("\nInterrupted.")
         return 1
@@ -226,6 +233,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--ablation", default=None,
                         help="ablation spec, e.g. 'sparsify:0.25' or "
                              "'remove_edge_type:author-paper'")
+        sp.add_argument("--device", choices=DEVICE_CHOICES, default="auto",
+                        help="auto (GPU if available) | cuda | cpu. For "
+                             "inference, auto = the device the model was "
+                             "trained on")
 
     sp_train = sub.add_parser("train", help="hyperparameter search for one cell")
     add_cell_flags(sp_train, required=True)

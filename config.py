@@ -148,6 +148,9 @@ ABLATION_FEATURE_LEVELS   = ["feature_noise:0.1", "feature_noise:0.5",
 TIER2_DATASET  = "dblp"
 TIER2_ABLATION = "sparsify:0.5"
 TIER2_STRATEGY = "bayesian"
+# CPU comparison: each model's best clean GPU config (strategy "reuse"),
+# retrained and run for inference on the CPU of the same node type
+CPU_SEEDS = SEEDS
 
 # smoke-test mode (set by slurm/smoke.slurm): tiny budgets that only prove
 # the cluster path works end to end — never used for thesis results

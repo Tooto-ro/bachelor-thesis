@@ -54,14 +54,22 @@ TRAINING_METRIC_COLUMNS = {
     # resource
     "wall_time_s",
     "time_per_epoch_s",
-    "peak_vram_mb",
+    "peak_vram_mb",          # peak tensor memory allocated by PyTorch
+    "peak_vram_reserved_mb", # peak memory reserved by PyTorch's allocator
+    "peak_ram_mb",           # peak process RSS (incl. dataset + runtime)
     "avg_gpu_pct",
     "avg_power_w",
     "energy_wh",
     "energy_method",         # "counter" | "sampled" | "unavailable" (profiler)
+    "cpu_energy_wh",         # CPU package energy of the job's socket(s), RAPL
+    "cpu_avg_power_w",
+    "cpu_energy_method",     # "rapl" | "unavailable"
+    "cpu_socket_exclusive",  # job owned all CPUs of the measured socket(s)
+    "device",                # "cuda" | "cpu" — what the run trained on
     "num_params",
     # search cost (aggregate over all trials incl. the winner)
     "search_total_energy_wh",
+    "search_total_cpu_energy_wh",
     "search_total_time_s",
     "search_n_trials",
 }
@@ -73,12 +81,19 @@ INFERENCE_METRIC_COLUMNS = {
     "latency_mean_ms",
     "raw_latencies_ms",      # JSONB — list of the individual pass latencies
     "peak_vram_mb",
+    "peak_vram_reserved_mb",
+    "peak_ram_mb",
     "avg_gpu_pct",
     "avg_power_w",
     "energy_wh",             # whole measurement session
     "energy_per_pass_wh",    # energy_wh / energy_passes (comparable across models)
     "energy_passes",         # passes in the energy window (>= INFERENCE_RUNS)
     "energy_method",         # "counter" | "sampled" | "unavailable" (profiler)
+    "cpu_energy_wh",
+    "cpu_avg_power_w",
+    "cpu_energy_method",
+    "cpu_socket_exclusive",
+    "device",                # "cuda" | "cpu"
     "wall_time_s",
 }
 
@@ -217,6 +232,21 @@ ALTER TABLE training  ADD COLUMN IF NOT EXISTS epochs_run         INTEGER;
 ALTER TABLE inference ADD COLUMN IF NOT EXISTS energy_per_pass_wh DOUBLE PRECISION;
 ALTER TABLE inference ADD COLUMN IF NOT EXISTS energy_passes      INTEGER;
 ALTER TABLE inference ADD COLUMN IF NOT EXISTS energy_method      TEXT;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS peak_vram_reserved_mb DOUBLE PRECISION;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS peak_ram_mb           DOUBLE PRECISION;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS peak_vram_reserved_mb DOUBLE PRECISION;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS peak_ram_mb           DOUBLE PRECISION;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS cpu_energy_wh         DOUBLE PRECISION;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS cpu_avg_power_w       DOUBLE PRECISION;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS cpu_energy_method     TEXT;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS cpu_socket_exclusive  BOOLEAN;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS search_total_cpu_energy_wh DOUBLE PRECISION;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS cpu_energy_wh         DOUBLE PRECISION;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS cpu_avg_power_w       DOUBLE PRECISION;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS cpu_energy_method     TEXT;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS cpu_socket_exclusive  BOOLEAN;
+ALTER TABLE training  ADD COLUMN IF NOT EXISTS device                TEXT;
+ALTER TABLE inference ADD COLUMN IF NOT EXISTS device                TEXT;
 
 -- auto-update updated_at on every row change
 CREATE OR REPLACE FUNCTION update_updated_at()

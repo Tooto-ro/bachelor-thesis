@@ -124,6 +124,7 @@ def train_model(model, data: dict, hyperparams: dict,
         phase         = "training",
         num_epochs    = max_epochs,
         extra_context = {"num_params": num_params, **hyperparams},
+        device        = device,
     ) as prof:
         for epoch in range(1, max_epochs + 1):
             epochs_run = epoch

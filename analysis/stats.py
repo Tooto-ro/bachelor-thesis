@@ -30,6 +30,7 @@ sys.path.append(str(Path(__file__).parent.parent))
 import numpy as np
 
 import config
+from device import is_cpu_run
 import db
 
 OUT = Path(__file__).parent / "report.txt"
@@ -59,7 +60,9 @@ def _training_runs():
 
 
 def _clean(rows):
-    return [r for r in rows if r["ablation"] is None]
+    """Clean GPU runs. CPU retrains are clean too, but kept apart: they are
+    compared against the GPU runs, never pooled with them."""
+    return [r for r in rows if r["ablation"] is None and not is_cpu_run(r)]
 
 
 def _group(rows, *keys):
@@ -125,7 +128,7 @@ def inference_stats():
     for i in infs:
         t = db.get_training_run(str(i["training_run_id"]))
         if (t and t["status"] == "completed" and t["ablation"] is None
-                and t["environment"] == ENVIRONMENT):
+                and t["environment"] == ENVIRONMENT and not is_cpu_run(t)):
             joined.append((t, i))
     for (ds, model, strat), pairs in sorted(
             _group([{"dataset": t["dataset"], "model": t["model"],

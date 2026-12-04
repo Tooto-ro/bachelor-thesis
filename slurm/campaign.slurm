@@ -43,13 +43,15 @@ p = argparse.ArgumentParser()
 for f in ("--model", "--dataset", "--strategy", "--ablation"):
     p.add_argument(f, default=None)
 p.add_argument("--seed", type=int)
+p.add_argument("--device", default="auto")
 a = p.parse_args(sys.argv[1:])
 want = parse_spec(a.ablation) if a.ablation else None
+want_cpu = a.device == "cpu"
 
 rows = [r for r in db.query_training_runs(model=a.model, dataset=a.dataset,
                                           search_strategy=a.strategy, seed=a.seed,
                                           status="completed")
-        if r["ablation"] == want]
+        if r["ablation"] == want and (r.get("device") == "cpu") == want_cpu]
 for r in rows:
     if db.query_inference_runs(training_run_id=str(r["run_id"]), status="completed"):
         print("done"); break
@@ -63,6 +65,7 @@ case "$STATE" in
     done)
         echo "   already complete — skipping"; exit 0 ;;
     inference*)
+        # --device auto: inference on the device the model was trained on
         $RUN python main.py inference --run-id "${STATE#inference }" ;;
     train)
         $RUN python main.py run $ARGS ;;

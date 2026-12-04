@@ -16,7 +16,7 @@ sys.path.append(str(Path(__file__).parent.parent / "slurm"))
 import config
 import main
 from experiments.ablations import parse_spec
-from make_cells import main_cells, tier1_cells, tier2_cells, write_all
+from make_cells import main_cells, tier1_cells, tier2_cells, cpu_cells, write_all
 
 
 def _parse(line):
@@ -29,6 +29,7 @@ def _parse(line):
     # + 3 feature levels x 3 datasets x 6 non-KGE models x 3 seeds
     (tier1_cells, (10 + 2 * 3) * 9 * 3 + 3 * 3 * 6 * 3),  # 594
     (tier2_cells, 9 * 3),                               # 27
+    (cpu_cells,   9 * 3 * len(config.CPU_SEEDS)),       # 81 with 3 seeds
 ])
 def test_counts_and_unique(cells, expected):
     lines = cells()
@@ -36,7 +37,8 @@ def test_counts_and_unique(cells, expected):
     assert len(set(lines)) == len(lines)
 
 
-@pytest.mark.parametrize("cells", [main_cells, tier1_cells, tier2_cells])
+@pytest.mark.parametrize("cells", [main_cells, tier1_cells, tier2_cells,
+                                   cpu_cells])
 def test_every_line_is_a_valid_run_call(cells):
     for line in cells():
         args = _parse(line)
@@ -73,6 +75,18 @@ def test_tier2_all_models_one_ablation():
     assert {a.ablation for a in args} == {config.TIER2_ABLATION}
     assert {a.dataset for a in args} == {config.TIER2_DATASET}
     assert {a.strategy for a in args} == {config.TIER2_STRATEGY}
+
+
+def test_cpu_cells_are_clean_reuse_on_cpu():
+    for line in cpu_cells():
+        args = _parse(line)
+        assert args.device == "cpu"
+        assert args.strategy == "reuse" and args.ablation is None
+
+
+def test_gpu_lists_use_default_device():
+    for cells in (main_cells, tier1_cells, tier2_cells):
+        assert all(_parse(l).device == "auto" for l in cells())
 
 
 def test_write_all(tmp_path):

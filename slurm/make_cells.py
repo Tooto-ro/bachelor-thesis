@@ -6,6 +6,7 @@ being the arguments for `python main.py run`:
     slurm/cells_main.txt    clean benchmark: models x datasets x strategies x seeds
     slurm/cells_tier1.txt   fixed-config ablations (strategy reuse)
     slurm/cells_tier2.txt   re-tuned ablation (full search on the ablated graph)
+    slurm/cells_cpu.txt     CPU comparison: best clean config retrained on CPU
 
 Everything comes from config.py, so the lists are reproducible; commit the
 generated files together with the config they came from.
@@ -23,9 +24,10 @@ import config
 OUT_DIR = Path(__file__).parent
 
 
-def _line(model, dataset, strategy, seed, ablation=None):
+def _line(model, dataset, strategy, seed, ablation=None, device=None):
     s = f"--model {model} --dataset {dataset} --strategy {strategy} --seed {seed}"
-    return s + (f" --ablation {ablation}" if ablation else "")
+    s += f" --ablation {ablation}" if ablation else ""
+    return s + (f" --device {device}" if device else "")
 
 
 def main_cells() -> list[str]:
@@ -59,10 +61,18 @@ def tier2_cells() -> list[str]:
             for s in config.SEEDS]
 
 
+def cpu_cells() -> list[str]:
+    return [_line(m, d, "reuse", s, device="cpu")
+            for d in config.DATASETS
+            for m in config.MODELS
+            for s in config.CPU_SEEDS]
+
+
 def write_all(out_dir: Path = OUT_DIR) -> dict:
     files = {"cells_main.txt":  main_cells(),
              "cells_tier1.txt": tier1_cells(),
-             "cells_tier2.txt": tier2_cells()}
+             "cells_tier2.txt": tier2_cells(),
+             "cells_cpu.txt":   cpu_cells()}
     for name, lines in files.items():
         (out_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {name: len(lines) for name, lines in files.items()}

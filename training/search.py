@@ -15,7 +15,8 @@ Strategies:
 Each trial is a FULL training via train_model(). The trial with the best
 validation macro-F1 wins: its checkpoint and metrics become the final
 result stored in the training table, together with the aggregate cost of
-the whole search (search_total_energy_wh / _time_s / _n_trials).
+the whole search (search_total_energy_wh / _cpu_energy_wh / _time_s /
+_n_trials).
 search_n_trials counts the configs actually trained (bayesian repeats are
 not counted, and neither are failed trials).
 
@@ -44,6 +45,7 @@ sys.path.append(str(Path(__file__).parent.parent))
 import torch
 
 import config
+from device import resolve_device, is_cpu_run
 import db
 from logger import Logger
 from training.trainer import train_model
@@ -148,9 +150,13 @@ def _config_key(hp: dict) -> tuple:
 def _best_clean_config(model_name: str, dataset_name: str) -> dict:
     """Winning hyperparams of the best clean (non-ablated) completed run
     for this (model, dataset), selected by validation macro-F1."""
+    # only real search winners on GPU: never another reuse run, never a
+    # CPU retrain (those are clean too, but borrowed configs, not searched)
     rows = [r for r in db.query_training_runs(
                 model=model_name, dataset=dataset_name, status="completed")
             if r["ablation"] is None and r["hyperparams"]
+            and r["search_strategy"] in config.SEARCH_STRATEGIES
+            and not is_cpu_run(r)
             and r.get("val_macro_f1") is not None]
     if not rows:
         raise ValueError(
@@ -162,19 +168,21 @@ def _best_clean_config(model_name: str, dataset_name: str) -> dict:
 
 # ── the search ─────────────────────────────────────────────────────────────────
 def run_search(model_name: str, dataset_name: str,
-               strategy: str, seed: int, ablation: str = None) -> str:
+               strategy: str, seed: int, ablation: str = None,
+               device: str = "auto") -> str:
     """
     Run one full hyperparameter search (or, for strategy='reuse', a single
     training with the best-val clean winner's config). `ablation` is an
     optional spec string like 'sparsify:0.25' applied to the graph after
-    loading. Returns the run_id of the winning training row.
+    loading. `device` is "auto" | "cuda" | "cpu" (see device.py).
+    Returns the run_id of the winning training row.
     """
     if strategy not in config.ALL_STRATEGIES:
         raise ValueError(f"Unknown strategy '{strategy}', "
                          f"choose from {config.ALL_STRATEGIES}")
     ablation_spec = parse_spec(ablation) if ablation else None
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(device)
 
     # one DB row for the whole search; its final content = the winner
     run_id = db.create_training_run(
@@ -211,12 +219,13 @@ def run_search(model_name: str, dataset_name: str,
             "metrics": None,
         }
         total_energy_wh = 0.0
+        total_cpu_wh    = 0.0       # stays 0.0 where RAPL is unavailable
         total_time_s    = 0.0
         n_trials_run    = 0
 
         def run_trial(trial_idx: int, hp: dict) -> float | None:
             """Train one config fully. Returns val macro-F1 or None on failure."""
-            nonlocal total_energy_wh, total_time_s, n_trials_run
+            nonlocal total_energy_wh, total_cpu_wh, total_time_s, n_trials_run
             trial_id = f"{run_id}_trial_{trial_idx:03d}"
             torch.manual_seed(seed)              # same init for every config
             try:
@@ -241,6 +250,7 @@ def run_search(model_name: str, dataset_name: str,
 
             n_trials_run    += 1
             total_energy_wh += metrics.get("energy_wh") or 0.0
+            total_cpu_wh    += metrics.get("cpu_energy_wh") or 0.0
             total_time_s    += metrics.get("wall_time_s") or 0.0
             score = metrics.get("val_macro_f1") or 0.0
 
@@ -330,8 +340,9 @@ def run_search(model_name: str, dataset_name: str,
         db.set_training_hyperparams(run_id, best["config"])
         db.store_training_metrics(run_id, {
             **best["metrics"],
-            "search_total_energy_wh": round(total_energy_wh, 6),
-            "search_total_time_s":    round(total_time_s, 4),
+            "search_total_energy_wh":     round(total_energy_wh, 6),
+            "search_total_cpu_energy_wh": round(total_cpu_wh, 6),
+            "search_total_time_s":        round(total_time_s, 4),
             "search_n_trials":        n_trials_run,
         })
         db.update_training_status(run_id, "completed")

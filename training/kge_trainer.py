@@ -138,6 +138,7 @@ def train_kge_model(model, data: dict, hyperparams: dict,
         phase         = "training",
         num_epochs    = max_epochs,
         extra_context = {"family": "kge", **hyperparams},
+        device        = device,
     ) as prof:
 
         # ══ PHASE 1 — embedding training ══════════════════════════════════════

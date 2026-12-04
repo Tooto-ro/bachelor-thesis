@@ -37,6 +37,7 @@ import numpy as np
 import torch
 
 import config
+from device import resolve_device
 import db
 from logger import Logger
 from profiler import Profiler
@@ -134,6 +135,9 @@ def run_inference(training_run_id: str, device=None) -> str:
     """
     Run the profiled inference session for a completed training run.
     Returns the inference_id of the stored row.
+
+    device: "auto" | "cuda" | "cpu" | torch.device | None. None = the device
+    the model was TRAINED on (so a CPU-trained model is also run on CPU).
     """
     # ── fetch the training row (source of truth) ───────────────────────────────
     training = db.get_training_run(training_run_id)
@@ -152,7 +156,9 @@ def run_inference(training_run_id: str, device=None) -> str:
         raise FileNotFoundError(f"Checkpoint missing: {ckpt_path}")
 
     if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = training.get("device") or "auto"
+    if not isinstance(device, torch.device):
+        device = resolve_device(device)
 
     inference_id = db.create_inference_run(training_run_id=training_run_id)
     logger = Logger(run_id=inference_id, model=model_name, dataset=dataset_name)
@@ -214,6 +220,7 @@ def run_inference(training_run_id: str, device=None) -> str:
                 "min_duration_s":  min_duration,
                 "n_test_nodes":    n_test_nodes,
             },
+            device        = device,
         ) as prof:
             t_start = time.perf_counter()
             with torch.no_grad():

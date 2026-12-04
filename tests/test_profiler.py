@@ -7,6 +7,7 @@ fallback, failed samples, GPU selection) is tested without a GPU. One extra
 test runs the real profiler and is skipped when no CUDA GPU is present.
 """
 
+import sys
 import time
 from types import SimpleNamespace
 
@@ -79,10 +80,12 @@ class FakeNVML:
 
 
 @pytest.fixture(autouse=True)
-def no_real_nvml(monkeypatch):
-    """Default: no NVML (deterministic). Tests opt in to a fake one."""
+def no_real_nvml(monkeypatch, tmp_path):
+    """Default: no NVML and no RAPL (deterministic). Tests opt in to fakes."""
     monkeypatch.setattr(profiler, "_nvml", lambda: None)
     monkeypatch.setattr(profiler, "_torch_gpu_uuid", lambda: None)
+    monkeypatch.setattr(profiler, "RAPL_ROOT", tmp_path / "no_rapl")
+    monkeypatch.setattr(profiler, "CPU_ROOT", tmp_path / "no_cpu")
 
 
 def use_fake(monkeypatch, fake, torch_uuid=None):
@@ -208,9 +211,11 @@ def test_metrics_keys_present():
     with Profiler(run_id="t", num_epochs=10) as prof:
         pass
     expected = {"wall_time_s", "time_per_epoch_s", "peak_vram_mb",
+                "peak_vram_reserved_mb", "peak_ram_mb", "ram_method",
                 "avg_gpu_pct", "avg_power_w", "energy_wh", "energy_method",
                 "gpu_uuid", "gpu_selected_by", "power_samples",
-                "power_sample_failures"}
+                "power_sample_failures", "cpu_energy_wh", "cpu_avg_power_w",
+                "cpu_energy_method", "cpu_socket_exclusive"}
     assert expected.issubset(prof.result.keys())
     assert "co2_grams" not in prof.result          # derived later, not here
 
@@ -253,3 +258,234 @@ def test_real_gpu_measures_energy(monkeypatch):
     assert r["energy_method"] in ("counter", "sampled")
     assert r["energy_wh"] > 0
     assert r["peak_vram_mb"] > 0
+    assert r["peak_vram_reserved_mb"] >= r["peak_vram_mb"]
+
+# ── RAM ────────────────────────────────────────────────────────────────────────
+
+def _fake_ram(monkeypatch, rss_values, reset_ok, hwm=None):
+    """rss_values are returned in turn (last one repeats)."""
+    calls = {"n": 0}
+    def rss():
+        v = rss_values[min(calls["n"], len(rss_values) - 1)]
+        calls["n"] += 1
+        return v
+    monkeypatch.setattr(profiler, "_rss_mb", rss)
+    monkeypatch.setattr(profiler, "_reset_peak_rss", lambda: reset_ok)
+    monkeypatch.setattr(profiler, "_peak_rss_mb", lambda: hwm)
+
+
+def test_ram_uses_kernel_peak_when_reset_works(monkeypatch):
+    _fake_ram(monkeypatch, [1000.0], reset_ok=True, hwm=1500.0)
+    with Profiler(run_id="t") as prof:
+        pass
+    assert prof.result["ram_method"] == "hwm"
+    assert prof.result["peak_ram_mb"] == pytest.approx(1500.0)
+
+
+def test_ram_sampled_fallback_takes_maximum(monkeypatch):
+    _fake_ram(monkeypatch, [800.0, 1200.0, 900.0], reset_ok=False)
+    with Profiler(run_id="t") as prof:
+        time.sleep(0.5)                 # a few sampler ticks
+    assert prof.result["ram_method"] == "sampled"
+    assert prof.result["peak_ram_mb"] == pytest.approx(1200.0)
+
+
+def test_ram_unavailable(monkeypatch):
+    _fake_ram(monkeypatch, [None], reset_ok=False)
+    with Profiler(run_id="t") as prof:
+        pass
+    assert prof.result["ram_method"] == "unavailable"
+    assert prof.result["peak_ram_mb"] is None
+
+
+def test_ram_measured_without_gpu():
+    """CPU-only runs (no NVML) still get a RAM measurement on Linux/psutil."""
+    with Profiler(run_id="t") as prof:
+        pass
+    if profiler._rss_mb() is not None:
+        assert prof.result["peak_ram_mb"] > 0
+
+
+def test_vram_none_without_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with Profiler(run_id="t") as prof:
+        pass
+    assert prof.result["peak_vram_mb"] is None
+    assert prof.result["peak_vram_reserved_mb"] is None
+
+
+@pytest.mark.skipif(profiler._proc_status_mb("VmRSS") is None,
+                    reason="needs Linux /proc")
+def test_real_peak_ram_sees_temporary_allocation():
+    """A 200 MB buffer created and freed inside the block must show up in the
+    peak, even though the process RSS drops again before the block ends."""
+    before = profiler._rss_mb()
+    with Profiler(run_id="t") as prof:
+        buf = b"x" * (200 * 1024 * 1024)    # written -> really resident
+        del buf
+    assert prof.result["peak_ram_mb"] >= before + 150
+
+
+# ── CPU energy (RAPL) ──────────────────────────────────────────────────────────
+
+class FakeSysfs:
+    """A fake /sys with 2 sockets x 4 CPUs and one RAPL package per socket
+    (plus a core sub-domain that must be ignored)."""
+
+    def __init__(self, root, max_uj=10_000_000_000, start=1_000_000):
+        if sys.platform == "win32":
+            # RAPL is Linux-only, and Windows can't create the "intel-rapl:0"
+            # folder names (':' is not allowed). These tests run on Linux/VSC.
+            pytest.skip("RAPL sysfs layout needs Linux")
+        self.rapl = root / "powercap"
+        self.cpu  = root / "cpu"
+        for c in range(8):
+            t = self.cpu / f"cpu{c}" / "topology"
+            t.mkdir(parents=True)
+            (t / "physical_package_id").write_text(str(c // 4))
+        for pkg in (0, 1):
+            d = self.rapl / f"intel-rapl:{pkg}"
+            d.mkdir(parents=True)
+            (d / "name").write_text(f"package-{pkg}")
+            (d / "max_energy_range_uj").write_text(str(max_uj))
+            self.set(pkg, start)
+            sub = self.rapl / f"intel-rapl:{pkg}:0"
+            sub.mkdir()
+            (sub / "name").write_text("core")
+            (sub / "max_energy_range_uj").write_text(str(max_uj))
+            (sub / "energy_uj").write_text(str(start))
+
+    def set(self, pkg, uj, sub=False):
+        name = f"intel-rapl:{pkg}:0" if sub else f"intel-rapl:{pkg}"
+        (self.rapl / name / "energy_uj").write_text(str(uj))
+
+
+@pytest.fixture
+def fake_rapl(monkeypatch, tmp_path):
+    fs = FakeSysfs(tmp_path / "sys")
+    monkeypatch.setattr(profiler, "RAPL_ROOT", fs.rapl)
+    monkeypatch.setattr(profiler, "CPU_ROOT", fs.cpu)
+    return fs
+
+
+def _job_on(monkeypatch, cpus):
+    monkeypatch.setattr(profiler, "_job_cpus", lambda: set(cpus))
+
+
+def test_rapl_counts_only_the_jobs_socket(monkeypatch, fake_rapl):
+    _job_on(monkeypatch, [0, 1, 2, 3])                 # all of socket 0
+    with Profiler(run_id="t") as prof:
+        fake_rapl.set(0, 1_000_000 + 3_600_000_000)    # +3600 J = 1 Wh
+        fake_rapl.set(1, 1_000_000 + 7_200_000_000)    # other socket: ignored
+        fake_rapl.set(0, 9_999_999, sub=True)          # sub-domain: ignored
+    r = prof.result
+    assert r["cpu_energy_method"] == "rapl"
+    assert r["cpu_energy_wh"] == pytest.approx(1.0)
+    assert r["cpu_packages"] == [0]
+    assert r["cpu_socket_exclusive"] is True
+
+
+def test_rapl_handles_counter_wrap(monkeypatch, tmp_path):
+    fs = FakeSysfs(tmp_path / "sys", max_uj=10_000_000, start=9_000_000)
+    monkeypatch.setattr(profiler, "RAPL_ROOT", fs.rapl)
+    monkeypatch.setattr(profiler, "CPU_ROOT", fs.cpu)
+    _job_on(monkeypatch, [0, 1, 2, 3])
+    with Profiler(run_id="t") as prof:
+        fs.set(0, 1_000_000)          # wrapped: 9.0 -> 10.0 (max) -> 1.0 J
+    r = prof.result
+    assert r["cpu_energy_wh"] == pytest.approx(2.0 / 3600, abs=1e-8)   # 2 J
+    assert r["cpu_counter_wraps"] == 1
+
+
+def test_rapl_sums_over_many_wraps(monkeypatch, tmp_path):
+    """Long runs wrap repeatedly; each tick's delta is added up."""
+    fs = FakeSysfs(tmp_path / "sys", max_uj=10_000_000, start=0)
+    monkeypatch.setattr(profiler, "RAPL_ROOT", fs.rapl)
+    monkeypatch.setattr(profiler, "CPU_ROOT", fs.cpu)
+    _job_on(monkeypatch, [0, 1, 2, 3])
+    with Profiler(run_id="t") as prof:
+        meter = prof._rapl
+        for v in (6_000_000, 2_000_000, 8_000_000, 4_000_000):
+            fs.set(0, v)
+            meter.sample()            # as the sampler thread would
+    # 6 + 6 (wrap) + 6 + 6 (wrap) = 24 J
+    assert prof.result["cpu_energy_wh"] == pytest.approx(24.0 / 3600, abs=1e-8)
+
+
+def test_rapl_shared_socket_is_flagged(monkeypatch, fake_rapl):
+    _job_on(monkeypatch, [0, 1])                       # half of socket 0
+    with Profiler(run_id="t") as prof:
+        pass
+    assert prof.result["cpu_packages"] == [0]
+    assert prof.result["cpu_socket_exclusive"] is False
+
+
+def test_rapl_job_on_both_sockets(monkeypatch, fake_rapl):
+    _job_on(monkeypatch, [2, 3, 4, 5])
+    with Profiler(run_id="t") as prof:
+        fake_rapl.set(0, 1_000_000 + 1_800_000_000)    # 0.5 Wh
+        fake_rapl.set(1, 1_000_000 + 1_800_000_000)    # 0.5 Wh
+    assert prof.result["cpu_packages"] == [0, 1]
+    assert prof.result["cpu_energy_wh"] == pytest.approx(1.0)
+
+
+def test_rapl_unavailable_without_sysfs():
+    with Profiler(run_id="t") as prof:
+        pass
+    assert prof.result["cpu_energy_method"] == "unavailable"
+    assert prof.result["cpu_energy_wh"] is None
+
+
+def test_rapl_unavailable_when_unreadable(monkeypatch, fake_rapl):
+    _job_on(monkeypatch, [0, 1, 2, 3])
+    real = profiler._read_uj
+    def deny(path):
+        if path.name == "energy_uj":
+            raise PermissionError("root only")
+        return real(path)
+    monkeypatch.setattr(profiler, "_read_uj", deny)
+    with Profiler(run_id="t") as prof:
+        pass
+    assert prof.result["cpu_energy_method"] == "unavailable"
+
+
+def test_rapl_unavailable_without_affinity(monkeypatch, fake_rapl):
+    _job_on(monkeypatch, [])                           # e.g. Windows -> None/empty
+    with Profiler(run_id="t") as prof:
+        pass
+    assert prof.result["cpu_energy_method"] == "unavailable"
+
+
+# ── device="cpu" (CPU runs) ────────────────────────────────────────────────────
+
+def test_cpu_run_does_not_measure_gpu(monkeypatch):
+    """A CPU run on a GPU node: NVML is never opened, GPU energy and VRAM are
+    empty, but RAM is still measured and the device is recorded."""
+    fake = FakeNVML({"GPU-a": {"energy": [0, 3_600_000]}})
+    use_fake(monkeypatch, fake, torch_uuid="GPU-a")
+    with Profiler(run_id="t", device="cpu") as prof:
+        pass
+    r = prof.result
+    assert r["device"] == "cpu"
+    assert r["energy_method"] == "not_used"
+    assert r["energy_wh"] is None and r["peak_vram_mb"] is None
+    assert fake._energy_calls["GPU-a"] == 0          # GPU never touched
+    if profiler._rss_mb() is not None:
+        assert r["peak_ram_mb"] > 0
+
+
+def test_device_recorded_for_gpu_runs(monkeypatch):
+    fake = FakeNVML({"GPU-a": {"energy": [0, 3_600_000]}})
+    use_fake(monkeypatch, fake, torch_uuid="GPU-a")
+    with Profiler(run_id="t", device="cuda") as prof:
+        pass
+    assert prof.result["device"] == "cuda"
+    assert prof.result["energy_method"] == "counter"
+
+
+def test_device_accepts_torch_device(monkeypatch):
+    class Dev:                       # stands in for torch.device("cpu")
+        type = "cpu"
+    with Profiler(run_id="t", device=Dev()) as prof:
+        pass
+    assert prof.result["device"] == "cpu"
