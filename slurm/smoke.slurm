@@ -32,6 +32,11 @@ export DATA_ROOT="$DATA_ROOT/smoke"     # env beats .env inside python-dotenv
 export THESIS_SMOKE=1                   # tiny budgets (see config.py)
 rm -rf "$DATA_ROOT"/results "$DATA_ROOT"/logs "$DATA_ROOT"/checkpoints
 
+# the repo and DATA_ROOT live on /gpfs, which Apptainer does not mount by
+# default: without this the container sees neither the code nor the data
+# DATA_ROOT is .../thesis/smoke here; smoke/data links to .../thesis/data,
+# so mount the parent (.../thesis) to keep the link valid in the container
+export APPTAINER_BINDPATH="$SLURM_SUBMIT_DIR,${DATA_ROOT%/smoke}"
 RUN="apptainer exec --nv thesis.sif"
 
 echo "== GPU =="

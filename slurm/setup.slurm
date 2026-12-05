@@ -19,6 +19,9 @@ set -uo pipefail
 cd "$SLURM_SUBMIT_DIR"
 module load apptainer 2>/dev/null || true
 set -a; source .env; set +a
+# the repo and DATA_ROOT live on /gpfs, which Apptainer does not mount by
+# default: without this the container sees neither the code nor the data
+export APPTAINER_BINDPATH="$SLURM_SUBMIT_DIR,$DATA_ROOT"
 
 fail() { echo; echo "  [FAIL] $*"; echo "SETUP FAILED"; exit 1; }
 step() { echo; echo "== $* =="; }

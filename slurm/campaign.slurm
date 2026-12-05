@@ -29,6 +29,9 @@ CELLS=${1:?usage: sbatch --array=... slurm/campaign.slurm <cells file>}
 ARGS=$(sed -n "${SLURM_ARRAY_TASK_ID}p" "$CELLS")
 [ -n "$ARGS" ] || { echo "no line ${SLURM_ARRAY_TASK_ID} in $CELLS"; exit 2; }
 
+# the repo and DATA_ROOT live on /gpfs, which Apptainer does not mount by
+# default: without this the container sees neither the code nor the data
+export APPTAINER_BINDPATH="$SLURM_SUBMIT_DIR,$DATA_ROOT"
 RUN="apptainer exec --nv thesis.sif"
 echo "== cell ${SLURM_ARRAY_TASK_ID} of $CELLS: $ARGS =="
 echo "   node $(hostname), job ${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
