@@ -11,11 +11,14 @@
 #   --dataset D --model M --strategy S --seed N --ablation A   filters (exact match)
 #   --parallel N   at most N cells of this batch on GPUs at once (default 8)
 #   --dry-run      only show the matching cells, submit nothing
+#   --force        (tier1 / cpu) submit even if the main runs are not complete
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # batch_submit <part> <cells file> <time limit> <allowed filter flags...> -- "$@"
+# Set NEEDS_MAIN=1 before calling to refuse batches whose dataset/model pairs
+# do not have all their main cells done yet (tier1 and cpu borrow those configs).
 batch_submit() {
     local part=$1 cells=$2 time=$3; shift 3
     local allowed=()
@@ -23,11 +26,12 @@ batch_submit() {
     shift
 
     local -A want=()
-    local parallel=8 dry=0
+    local parallel=8 dry=0 force=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --parallel) parallel=$2; shift 2 ;;
             --dry-run)  dry=1; shift ;;
+            --force)    force=1; shift ;;
             --*)
                 local key=${1#--}
                 [[ " ${allowed[*]} " == *" $key "* ]] \
@@ -41,7 +45,8 @@ batch_submit() {
     # (re)generate the cell lists from config.py, inside the container
     [ -f thesis.sif ] || { echo "thesis.sif missing — run setup_vsc.sh first"; exit 1; }
     module load apptainer 2>/dev/null || true
-    export APPTAINER_BINDPATH="$PWD"
+    set -a; source ./.env; set +a
+    export APPTAINER_BINDPATH="$PWD,$DATA_ROOT"
     apptainer exec thesis.sif python slurm/make_cells.py >/dev/null
 
     # keep the lines whose --key value matches every given filter
@@ -61,6 +66,15 @@ batch_submit() {
     if [ "$n" -eq 0 ]; then rm -f "$batch"; exit 1; fi
     head -n 5 "$batch" | sed 's/^/    /'
     [ "$n" -gt 5 ] && echo "    ... ($((n - 5)) more)"
+
+    if [ "${NEEDS_MAIN:-0}" == "1" ] && [ "$force" -eq 0 ]; then
+        if ! apptainer exec thesis.sif python slurm/campaign_status.py --check-main "$batch"; then
+            rm -f "$batch"
+            echo "not submitted — finish those main cells first (or add --force)"
+            exit 1
+        fi
+        echo "main runs complete for every dataset/model in this batch"
+    fi
 
     if [ "$dry" -eq 1 ]; then rm -f "$batch"; echo "dry run — nothing submitted"; return 0; fi
 
