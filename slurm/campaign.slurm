@@ -15,8 +15,8 @@
 #SBATCH --partition=zen2_0256_a40x2
 #SBATCH --qos=zen2_0256_a40x2
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
+# no --mem / --cpus-per-task: on the A40 partition one GPU = half a node
+# (8 cores + half the RAM); VSC rejects explicit memory settings there
 #SBATCH --time=24:00:00
 #SBATCH --output=slurm_logs/%x_%A_%a.out
 
