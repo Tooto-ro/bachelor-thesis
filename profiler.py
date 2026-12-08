@@ -12,10 +12,11 @@ Energy, in order of preference:
                  never averaged in as 0 W.
     unavailable  No NVIDIA GPU / NVML: energy and power are None.
 
-GPU selection: the NVML device is looked up by the UUID of the GPU PyTorch is
+GPU selection: the NVML device is matched to the UUID of the GPU PyTorch is
 using, so on a multi-GPU node (VSC-5: 2x A40) only the allocated GPU is
-measured. If the UUID can't be determined, NVML index 0 is used and recorded
-as such ("gpu_selected_by": "index0").
+measured ("gpu_selected_by": "uuid"). If the UUID can't be matched but NVML
+sees exactly one GPU (SLURM hides the neighbour's), that one is ours
+("only_gpu"). Otherwise NVML index 0 is used and recorded as "index0".
 
 Memory:
     peak_vram_mb           peak memory PyTorch ALLOCATED for tensors in the block
@@ -227,18 +228,63 @@ def _torch_gpu_uuid():
     return uuid if uuid.startswith("GPU-") else f"GPU-{uuid}"
 
 
+def _norm_uuid(uuid):
+    """'GPU-CE5C70CF-...', b'...', 'ce5c70cf...' -> 'ce5c70cf...' (lowercase hex only)."""
+    if isinstance(uuid, bytes):
+        uuid = uuid.decode(errors="ignore")
+    uuid = str(uuid).strip().lower()
+    if uuid.startswith("gpu-"):
+        uuid = uuid[4:]
+    return uuid.replace("-", "")
+
+
+def _nvml_uuid(nvml, handle):
+    """UUID NVML reports for a handle ('GPU-...'), or None."""
+    try:
+        uuid = nvml.nvmlDeviceGetUUID(handle)
+    except Exception:
+        return None
+    return uuid.decode() if isinstance(uuid, bytes) else str(uuid)
+
+
 def _select_handle(nvml):
-    """(handle, uuid, selected_by) for the GPU to measure, or (None, None, None)."""
-    uuid = _torch_gpu_uuid()
-    if uuid:
+    """(handle, uuid, selected_by) for the GPU to measure, or (None, None, None).
+
+    selected_by:
+        uuid      PyTorch's GPU UUID matched an NVML device (exact)
+        only_gpu  UUID not usable, but NVML sees exactly one GPU, so it is ours
+                  (SLURM/cgroups hide the neighbour's GPU) -> also exact
+        index0    UUID not usable and several GPUs visible: NVML index 0,
+                  which may be the wrong GPU
+    """
+    torch_uuid = _torch_gpu_uuid()
+    try:
+        count = int(nvml.nvmlDeviceGetCount())
+    except Exception:
+        count = None
+
+    if torch_uuid:
+        want = _norm_uuid(torch_uuid)
+        # compare against every visible device (format-tolerant)
+        for i in range(count or 0):
+            try:
+                handle = nvml.nvmlDeviceGetHandleByIndex(i)
+            except Exception:
+                continue                    # e.g. a GPU hidden by cgroups
+            uuid = _nvml_uuid(nvml, handle)
+            if uuid and _norm_uuid(uuid) == want:
+                return handle, uuid, "uuid"
+        # direct lookup (needs NVML's exact 'GPU-...' form)
         try:
-            return nvml.nvmlDeviceGetHandleByUUID(uuid.encode()), uuid, "uuid"
+            return nvml.nvmlDeviceGetHandleByUUID(torch_uuid.encode()), torch_uuid, "uuid"
         except Exception:
             pass
+
     try:
-        return nvml.nvmlDeviceGetHandleByIndex(0), None, "index0"
+        handle = nvml.nvmlDeviceGetHandleByIndex(0)
     except Exception:
         return None, None, None
+    return handle, _nvml_uuid(nvml, handle), ("only_gpu" if count == 1 else "index0")
 
 
 def _r(value, digits):

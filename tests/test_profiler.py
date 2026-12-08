@@ -37,12 +37,13 @@ class FakeNVML:
 
     devices        : {uuid: {"energy": [mJ readings...] or None,
                              "power":  [mW readings or Exception...]}}
-    index0         : uuid returned for nvmlDeviceGetHandleByIndex(0)
+    index0         : uuid NVML lists first (index 0); the rest follow
     """
 
     def __init__(self, devices, index0=None):
         self.devices = devices
         self.index0  = index0 or next(iter(devices))
+        self.order   = [self.index0] + [u for u in devices if u != self.index0]
         self._energy_calls = {u: 0 for u in devices}
         self._power_calls  = {u: 0 for u in devices}
         self.shutdown_called = False
@@ -54,7 +55,13 @@ class FakeNVML:
         return uuid
 
     def nvmlDeviceGetHandleByIndex(self, index):
-        return self.index0
+        return self.order[index]
+
+    def nvmlDeviceGetCount(self):
+        return len(self.order)
+
+    def nvmlDeviceGetUUID(self, handle):
+        return handle
 
     def nvmlDeviceGetTotalEnergyConsumption(self, handle):
         readings = self.devices[handle].get("energy")
@@ -126,8 +133,41 @@ def test_selects_allocated_gpu_by_uuid(monkeypatch):
     assert prof.result["energy_wh"] == pytest.approx(2.0)
 
 
-def test_falls_back_to_index0_without_uuid(monkeypatch):
+def test_uuid_matched_in_any_format(monkeypatch):
+    """PyTorch's UUID without 'GPU-' / in upper case still finds the right GPU."""
+    fake = FakeNVML({
+        "GPU-aaaa-1111": {"energy": [0, 999_000_000]},
+        "GPU-bbbb-2222": {"energy": [0, 3_600_000]},             # 1 Wh
+    }, index0="GPU-aaaa-1111")
+    use_fake(monkeypatch, fake, torch_uuid="BBBB-2222")
+
+    with Profiler(run_id="t") as prof:
+        time.sleep(0.05)
+
+    assert prof.result["gpu_selected_by"] == "uuid"
+    assert prof.result["gpu_uuid"] == "GPU-bbbb-2222"
+    assert prof.result["energy_wh"] == pytest.approx(1.0)
+
+
+def test_single_visible_gpu_is_ours(monkeypatch):
+    """No usable UUID, one GPU visible (SLURM hides the other) -> only_gpu."""
     fake = FakeNVML({"GPU-only": {"energy": [0, 3_600_000]}})
+    use_fake(monkeypatch, fake, torch_uuid="GPU-garbage")
+
+    with Profiler(run_id="t") as prof:
+        time.sleep(0.05)
+
+    assert prof.result["gpu_selected_by"] == "only_gpu"
+    assert prof.result["gpu_uuid"] == "GPU-only"
+    assert prof.result["energy_wh"] == pytest.approx(1.0)
+
+
+def test_falls_back_to_index0_without_uuid(monkeypatch):
+    """No UUID and two GPUs visible -> index 0, flagged as such."""
+    fake = FakeNVML({
+        "GPU-first":  {"energy": [0, 3_600_000]},
+        "GPU-second": {"energy": [0, 7_200_000]},
+    })
     use_fake(monkeypatch, fake, torch_uuid=None)
 
     with Profiler(run_id="t") as prof:

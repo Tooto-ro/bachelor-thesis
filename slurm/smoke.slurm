@@ -126,7 +126,7 @@ def check(label, model, strategy, ablation, device):
             if i.get("energy_method") != "counter":    p.append(f"inference energy_method={i.get('energy_method')} (want counter)")
             if not (i.get("energy_per_pass_wh") or 0) > 0: p.append("energy_per_pass_wh missing")
             sel = gpu_selected_by(model, i["inference_id"])
-            if sel != "uuid":                          p.append(f"GPU selected by {sel} (want uuid)")
+            if sel not in ("uuid", "only_gpu"):        p.append(f"GPU selected by {sel} (want uuid or only_gpu)")
 
     # path-specific
     if strategy == "reuse":
